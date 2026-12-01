@@ -142,11 +142,29 @@ function reply(response, status, body) {
 function callCenter(endpoint, route, id, payload) {
     const { invite, credential } = endpoint;
     const pin = new node_crypto_1.X509Certificate(invite.cert).fingerprint256;
+    let memoryFields = {};
+    if (route === "memory" && payload) {
+        const useGzip = Boolean(payload.__useGzip);
+        const rawBundle = payload.__bundle || payload;
+        if (useGzip) {
+            const gz = node_zlib_1.gzipSync(Buffer.from(JSON.stringify(rawBundle), "utf8"), { level: 6 }).toString("base64");
+            memoryFields = { bundleGzip: gz, acceptGzip: true };
+        } else {
+            const rawStr = JSON.stringify(rawBundle);
+            // Keep plaintext JSON under 3.2MB for rolling compatibility with <=0.4.6 Centers; auto-gzip above threshold
+            if (Buffer.byteLength(rawStr, "utf8") > 3.2 * 1024 * 1024) {
+                const gz = node_zlib_1.gzipSync(Buffer.from(rawStr, "utf8"), { level: 6 }).toString("base64");
+                memoryFields = { bundleGzip: gz, acceptGzip: true };
+            } else {
+                memoryFields = { bundle: rawBundle, acceptGzip: true };
+            }
+        }
+    }
     const body = JSON.stringify({
         id, credential,
         ...(route === "join" ? { token: invite.token, name: deviceName() } : {}),
         ...(route === "skills" && payload ? { skill: payload } : {}),
-        ...(route === "memory" && payload ? { bundle: payload } : {}),
+        ...(route === "memory" ? memoryFields : {}),
         ...(route === "projects" && payload
             ? (Array.isArray(payload)
                 ? { projects: payload }
@@ -188,7 +206,14 @@ function callCenter(endpoint, route, id, payload) {
                 return;
             }
             if (route === "memory") {
-                void readBody(res, 4 * 1024 * 1024).then(resolve, reject);
+                void readBody(res, 16 * 1024 * 1024).then((data) => {
+                    if (data && typeof data.bundleGzip === "string") {
+                        const inflated = node_zlib_1.gunzipSync(Buffer.from(data.bundleGzip, "base64")).toString("utf8");
+                        resolve({ ...data, bundle: JSON.parse(inflated), __centerGzip: true });
+                        return;
+                    }
+                    resolve(data);
+                }, reject);
                 return;
             }
             if (route === "projects") {
@@ -213,7 +238,7 @@ function callCenter(endpoint, route, id, payload) {
                 });
             }).catch(() => reject(new Error("中心返回的配对状态无效。")));
         });
-        const timeoutMs = route === "project-files" ? 60_000 : route === "skills" ? 45_000 : route === "memory" ? 12_000 : route === "projects" ? 15_000 : 4500;
+        const timeoutMs = route === "project-files" ? 60_000 : route === "skills" ? 45_000 : route === "memory" ? 20_000 : route === "projects" ? 15_000 : 4500;
         const timer = setTimeout(() => req.destroy(new Error("QLEX center timeout")), timeoutMs);
         req.once("error", () => reject(new Error("无法连接或验证中心。请检查中心是否在线、Tailscale 连接和防火墙设置。")));
         req.once("close", () => clearTimeout(timer));
@@ -503,8 +528,12 @@ class DevicePairing {
         if (mode !== "endpoint" || endpoint?.status !== "connected" || !this.memoryArchive) return null;
         this.memorySyncing = (async () => {
             const localBundle = this.memoryArchive.exportSyncBundle({ deviceId: local.deviceId, deviceName: deviceName(), canonical: false });
-            const response = await callCenter(endpoint, "memory", local.deviceId, localBundle);
+            const reqPayload = this.centerSupportsMemoryGzip
+                ? { __useGzip: true, __bundle: localBundle }
+                : localBundle;
+            const response = await callCenter(endpoint, "memory", local.deviceId, reqPayload);
             if (!response?.bundle) return null;
+            if (response.__centerGzip) this.centerSupportsMemoryGzip = true;
             const peerLabel = endpoint.name || endpoint.invite.host;
             const mergedLocal = this.memoryArchive.mergeSyncBundle(response.bundle, { isCenter: false, peerName: peerLabel });
             this.endpointOnline = true;
@@ -723,8 +752,8 @@ class DevicePairing {
                 reply(res, 404, {});
                 return;
             }
-            const maxBody = (projectFiles || skills) ? 64 * 1024 * 1024 : memory ? 4 * 1024 * 1024 : projects ? 6 * 1024 * 1024 : 4096;
-            const { id, credential, token, name, skill, bundle, projects: incomingProjects, deleted: incomingDeleted, fileTransfer } = await readBody(req, maxBody);
+            const maxBody = (projectFiles || skills) ? 64 * 1024 * 1024 : memory ? 16 * 1024 * 1024 : projects ? 6 * 1024 * 1024 : 4096;
+            const { id, credential, token, name, skill, bundle, bundleGzip, acceptGzip, projects: incomingProjects, deleted: incomingDeleted, fileTransfer } = await readBody(req, maxBody);
             if (typeof id !== "string" || !idPattern.test(id) || typeof credential !== "string" || !secretPattern.test(credential)) {
                 reply(res, 400, {});
                 return;
@@ -742,8 +771,17 @@ class DevicePairing {
                     reply(res, 403, {});
                     return;
                 }
+                let incomingBundle = bundle;
+                if (!incomingBundle && typeof bundleGzip === "string") {
+                    try {
+                        incomingBundle = JSON.parse(node_zlib_1.gunzipSync(Buffer.from(bundleGzip, "base64")).toString("utf8"));
+                    } catch {
+                        reply(res, 400, {});
+                        return;
+                    }
+                }
                 this.peerSeenAt.set(id, Date.now());
-                const merged = this.memoryArchive.mergeSyncBundle(bundle, { isCenter: true, peerName: existing.name });
+                const merged = this.memoryArchive.mergeSyncBundle(incomingBundle, { isCenter: true, peerName: existing.name });
                 const centerBundle = this.memoryArchive.exportSyncBundle({
                     deviceId: this.store.snapshot().deviceId,
                     deviceName: deviceName(),
@@ -759,7 +797,12 @@ class DevicePairing {
                     pulledUpdated: 0,
                 };
                 this.onChange?.("memory");
-                reply(res, 200, { ok: true, merged, bundle: centerBundle });
+                if (acceptGzip || typeof bundleGzip === "string") {
+                    const gz = node_zlib_1.gzipSync(Buffer.from(JSON.stringify(centerBundle), "utf8"), { level: 6 }).toString("base64");
+                    reply(res, 200, { ok: true, merged, bundleGzip: gz });
+                } else {
+                    reply(res, 200, { ok: true, merged, bundle: centerBundle });
+                }
                 return;
             }
             if (projects) {

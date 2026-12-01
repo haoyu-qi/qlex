@@ -120,7 +120,7 @@ function printMarkdownRecall(res) {
     } else {
         console.log("");
         for (const r of res.results) {
-            const meta = [r.bank, r.scope, r.project || null, \`score \${r.score}\`, r.status !== "active" ? r.status : null].filter(Boolean).join(" · ");
+            const meta = [r.bank, r.scope, r.project || null, r.originDevice || null, \`score \${r.score}\`, r.status !== "active" ? r.status : null].filter(Boolean).join(" · ");
             console.log(\`- \\\`\${r.uri}\\\` **[\${meta}]** \${r.l0}\`);
             if (res.level === "L1" && r.l1 && r.l1 !== r.l0) {
                 console.log(\`  \${r.l1.replace(/\\n/g, "\\n  ")}\`);

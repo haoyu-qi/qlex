@@ -14,11 +14,73 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
+const { createHash } = require("node:crypto");
 const { homedir } = require("node:os");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
+let _NodeDatabaseSync = null;
+try {
+    _NodeDatabaseSync = require("node:sqlite").DatabaseSync || null;
+} catch {
+    _NodeDatabaseSync = null;
+}
+
+/**
+ * Cross-platform read-only SQLite query helper:
+ *  1. Built-in `node:sqlite` (Node 22.5+ / Electron 36+ — zero external binary, works on Windows & macOS)
+ *  2. `sqlite3 -readonly -json` CLI fallback
+ *  3. `python3` / `python` sqlite3 module fallback (for older runtimes without sqlite3.exe on Windows)
+ */
+async function querySqliteReadOnly(dbPath, sql, { timeout = 8000, maxBuffer = 12 * 1024 * 1024 } = {}) {
+    if (!dbPath || !fs.existsSync(dbPath)) return [];
+    let lastErr = null;
+    if (_NodeDatabaseSync) {
+        let db = null;
+        try {
+            db = new _NodeDatabaseSync(dbPath, { readOnly: true });
+            const rows = db.prepare(sql).all();
+            return Array.isArray(rows) ? rows.map(r => ({ ...r })) : [];
+        } catch (err) {
+            lastErr = err;
+        } finally {
+            try { db?.close(); } catch { /* ignore */ }
+        }
+    }
+    try {
+        const { stdout } = await execFileAsync(
+            "sqlite3",
+            ["-readonly", "-json", dbPath, sql],
+            { timeout, maxBuffer, windowsHide: true }
+        );
+        return JSON.parse(stdout || "[]");
+    } catch (err) {
+        lastErr = err;
+    }
+    const pyScript = [
+        "import json, sqlite3, sys",
+        "p, q = sys.argv[1], sys.argv[2]",
+        "con = sqlite3.connect('file:' + p.replace('\\\\', '/') + '?mode=ro', uri=True, timeout=5)",
+        "con.row_factory = sqlite3.Row",
+        "cur = con.execute(q)",
+        "print(json.dumps([dict(r) for r in cur.fetchall()], ensure_ascii=False))",
+        "con.close()",
+    ].join("\n");
+    for (const pyBin of (process.platform === "win32" ? ["python", "python3"] : ["python3", "python"])) {
+        try {
+            const { stdout } = await execFileAsync(
+                pyBin,
+                ["-c", pyScript, dbPath, sql],
+                { timeout, maxBuffer, windowsHide: true }
+            );
+            return JSON.parse(stdout || "[]");
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error("SQLite reader unavailable");
+}
 const SOURCES = ["antigravity", "codex", "claude", "hermes", "dsh", "workbuddy", "zcode", "t3code"];
 const SOURCE_LABELS = {
     antigravity: "Antigravity",
@@ -161,6 +223,12 @@ function extractRealUserText(raw) {
     s = s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "");
     s = s.replace(/<copilot-context>[\s\S]*?<\/copilot-context>/gi, "");
     s = s.replace(/<external_codex_[^>]*>[\s\S]*?<\/external_codex_[^>]*>/gi, "");
+    // Strip Orca bot orchestration preamble & Hermes IM gateway origin headers
+    s = s.replace(/\[Orca:\s*your\s+other\s+chats\s+active[\s\S]*?\]\s*/gi, "");
+    s = s.replace(/\[Orca:\s*you\s+are\s+in\s+your\s+first\s+run[\s\S]*?(?:\n\n|$)/gi, "");
+    s = s.replace(/^Gateway\s+message\s+origin\s*\([^)]*\):\s*\{[^\n]*\}\s*/gim, "");
+    s = s.replace(/\[PRIOR\s+CONTEXT[\s\S]*?\[END\s+OF\s+PRIOR\s+CONTEXT[^\]]*\]/gi, "");
+    s = s.replace(/\[CONTEXT\s+COMPACTION[^\]]*\][\s\S]*$/gi, "");
     s = s.replace(/\[Image:[^\]]*\]/gi, "");
     s = s.replace(/\[File:[^\]]*\]/gi, "");
     s = s.replace(/\[Attached\s+image[^\]]*\]/gi, "");
@@ -175,6 +243,8 @@ function cleanAssistantOutput(raw, maxLen = 420) {
     if (typeof raw !== "string") return "";
     let s = raw
         .replace(SECRET_PATTERN, "[REDACTED]")
+        .replace(/\[PRIOR\s+CONTEXT[\s\S]*?\[END\s+OF\s+PRIOR\s+CONTEXT[^\]]*\]/gi, " ")
+        .replace(/\[CONTEXT\s+COMPACTION[^\]]*\][\s\S]*$/gi, " ")
         .replace(/```[\s\S]*?```/g, " ")
         .replace(/<[^>]+>/g, " ")
         .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
@@ -874,8 +944,8 @@ async function loadT3AntigravityWorkspaceMap(home, env, customPath) {
     for (const dbPath of dbCandidates) {
         const sql = `SELECT ps.provider_thread_id, t.title, p.workspace_root AS cwd FROM orchestration_v2_projection_provider_threads ps JOIN orchestration_v2_projection_threads t ON t.thread_id = ps.thread_id LEFT JOIN projection_projects p ON p.project_id = t.project_id WHERE ps.provider = 'antigravity';`;
         try {
-            const { stdout } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, sql], { timeout: 5000, maxBuffer: 4 * 1024 * 1024 });
-            for (const r of JSON.parse(stdout || "[]")) {
+            const rows = await querySqliteReadOnly(dbPath, sql, { timeout: 5000, maxBuffer: 4 * 1024 * 1024 });
+            for (const r of rows) {
                 if (typeof r.provider_thread_id !== "string") continue;
                 const m = r.provider_thread_id.match(/native-thread:([0-9a-f-]{36})$/i);
                 if (m) {
@@ -890,37 +960,99 @@ async function loadT3AntigravityWorkspaceMap(home, env, customPath) {
 }
 
 /**
- * 4. Hermes Collector (~/.hermes/state.db & profiles/<p>/state.db via sqlite3 -readonly -json)
+ * 4. Hermes Collector (~/.hermes/state.db & profiles/<p>/state.db via cross-platform read-only SQLite)
  * Uses per-session incremental ledger + per-day messages timestamps so resumed multi-day
- * sessions never retroactively steal tokens or topics from earlier days.
+ * sessions never retroactively steal tokens or topics from earlier days, and slices multi-day
+ * conversations by active day so long IM/Desktop sessions never lose historical context.
  */
-async function collectHermesSessions(home, env, sinceMs, cache = null) {
-    const dbCandidates = [
-        path.join(env.HERMES_HOME || path.join(home, ".hermes"), "state.db"),
-    ];
-    const profilesDir = path.join(env.HERMES_HOME || path.join(home, ".hermes"), "profiles");
-    for (const ent of safeReaddir(profilesDir)) {
-        if (ent.isDirectory()) {
-            const pDb = path.join(profilesDir, ent.name, "state.db");
-            if (fs.existsSync(pDb)) dbCandidates.push(pDb);
-        }
+async function collectHermesSessions(home, env, customPathOrSince, maybeSinceMs, maybeCache = null) {
+    let customPath = "";
+    let sinceMs = maybeSinceMs;
+    let cache = maybeCache;
+    if (typeof customPathOrSince === "number") {
+        sinceMs = customPathOrSince;
+        cache = maybeSinceMs || null;
+    } else {
+        customPath = typeof customPathOrSince === "string" ? customPathOrSince.trim() : "";
     }
-    const existingDbs = dbCandidates.filter(p => fs.existsSync(p));
-    const sessions = [];
 
-    for (const dbPath of existingDbs) {
-        const sinceSec = Math.floor(sinceMs / 1000);
-        const sql = `SELECT id, cwd, started_at, ended_at, last_activity_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, title FROM sessions WHERE COALESCE(last_activity_at, ended_at, started_at) >= ${sinceSec} ORDER BY started_at DESC LIMIT 800;`;
+    const dbEntries = [];
+    const seenDb = new Set();
+    const addDb = (dbPath, profile) => {
+        if (!dbPath || !fs.existsSync(dbPath)) return;
+        const resolved = path.resolve(dbPath);
+        if (seenDb.has(resolved)) return;
+        seenDb.add(resolved);
+        dbEntries.push({ dbPath: resolved, profile: profile || "default" });
+    };
+    const scanHermesRoot = (rootDir, labelPrefix = "") => {
+        if (!rootDir || !fs.existsSync(rootDir)) return;
         try {
-            const { stdout } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, sql], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-            const rows = JSON.parse(stdout || "[]");
+            if (fs.statSync(rootDir).isFile()) {
+                addDb(rootDir, labelPrefix || "custom");
+                return;
+            }
+        } catch { return; }
+        addDb(path.join(rootDir, "state.db"), labelPrefix || "default");
+        const profilesDir = path.join(rootDir, "profiles");
+        for (const ent of safeReaddir(profilesDir)) {
+            if (ent.isDirectory()) {
+                const pName = labelPrefix ? `${labelPrefix}/${ent.name}` : ent.name;
+                addDb(path.join(profilesDir, ent.name, "state.db"), pName);
+            }
+        }
+    };
+
+    if (customPath) scanHermesRoot(customPath, "custom");
+    scanHermesRoot(env.HERMES_HOME || path.join(home, ".hermes"), "");
+
+    const existingDbs = dbEntries.map(e => e.dbPath);
+    const sessions = [];
+    const errors = [];
+
+    const makeDet = () => ({ problems: [], outputs: [], tools: new Set(), files: new Set(), turns: 0, firstTs: 0, lastTs: 0 });
+    const pushDetailMsg = (det, um, sid) => {
+        if (um.tool_name) det.tools.add(String(um.tool_name));
+        const rawTs = num(um.timestamp);
+        const tsMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+        if (tsMs) {
+            if (!det.firstTs || tsMs < det.firstTs) det.firstTs = tsMs;
+            if (tsMs > det.lastTs) det.lastTs = tsMs;
+        }
+        const rawContent = String(um.content || "");
+        if (um.role === "user" && rawContent.length >= 8) {
+            const clean = extractRealUserText(rawContent);
+            if (clean && !isNoiseTopicText(clean, { sessionId: sid })) {
+                if (!det.problems.includes(clean)) {
+                    det.problems.push(clean);
+                    if (det.problems.length > 6) det.problems.shift();
+                }
+                collectFileRefs(rawContent, det.files);
+                return { clean, tsMs };
+            }
+        } else if (um.role === "assistant") {
+            det.turns++;
+            if (rawContent.trim().length >= 35) {
+                det.outputs.push(rawContent);
+                if (det.outputs.length > 6) det.outputs.shift();
+                collectFileRefs(rawContent, det.files);
+            }
+        }
+        return null;
+    };
+
+    for (const { dbPath, profile } of dbEntries) {
+        const sinceSec = Math.floor((sinceMs || 0) / 1000);
+        const sql = `SELECT id, cwd, started_at, ended_at, last_activity_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, title FROM sessions WHERE COALESCE(last_activity_at, ended_at, started_at) >= ${sinceSec} ORDER BY COALESCE(last_activity_at, ended_at, started_at) DESC LIMIT 800;`;
+        try {
+            const rows = await querySqliteReadOnly(dbPath, sql, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
 
             // Load per-day message weights for multi-day sessions (used on first-time ledger backfill)
             const msgWeightsBySession = new Map();
             try {
                 const msgSql = `SELECT session_id, date(timestamp, 'unixepoch', 'localtime') AS d, COUNT(*) AS cnt, SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS asst_cnt, SUM(COALESCE(token_count, 0)) AS tok_sum FROM messages WHERE timestamp >= ${sinceSec} GROUP BY session_id, d;`;
-                const { stdout: msgOut } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, msgSql], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-                for (const m of JSON.parse(msgOut || "[]")) {
+                const msgRows = await querySqliteReadOnly(dbPath, msgSql, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
+                for (const m of msgRows) {
                     if (!m.session_id || !m.d) continue;
                     const sid = String(m.session_id);
                     if (!msgWeightsBySession.has(sid)) msgWeightsBySession.set(sid, []);
@@ -929,45 +1061,45 @@ async function collectHermesSessions(home, env, sinceMs, cache = null) {
                 }
             } catch { /* older schema without messages table is fine */ }
 
-            // Load substantive user messages, tool actions, and final assistant outputs for non-cron Hermes sessions
+            // Load newest substantive messages (DESC LIMIT 12000, reversed to chronological order)
+            // so active recent sessions are NEVER starved by historical sessions exceeding 4000 rows!
             const msgTopicsBySession = new Map();
             const epDetailsBySession = new Map();
+            const epDetailsBySessionDay = new Map();
             try {
-                const detailSql = `SELECT m.session_id, m.role, m.tool_name, m.timestamp, substr(COALESCE(m.content, ''), 1, 700) AS content FROM messages m WHERE m.timestamp >= ${sinceSec} AND m.session_id NOT LIKE 'cron_%' AND (m.role IN ('user', 'assistant') OR m.tool_name IS NOT NULL) ORDER BY m.id ASC LIMIT 4000;`;
-                const { stdout: umOut } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, detailSql], { timeout: 8000, maxBuffer: 12 * 1024 * 1024 });
-                for (const um of JSON.parse(umOut || "[]")) {
+                const detailSql = `SELECT m.session_id, m.role, m.tool_name, m.timestamp, substr(COALESCE(m.content, ''), 1, 1400) AS content FROM messages m WHERE m.timestamp >= ${sinceSec} AND m.session_id NOT LIKE 'cron_%' AND (m.role IN ('user', 'assistant') OR m.tool_name IS NOT NULL) ORDER BY m.id DESC LIMIT 12000;`;
+                const umRows = (await querySqliteReadOnly(dbPath, detailSql, { timeout: 10000, maxBuffer: 24 * 1024 * 1024 })).reverse();
+                for (const um of umRows) {
                     const sid = String(um.session_id || "");
                     if (!sid) continue;
                     let det = epDetailsBySession.get(sid);
                     if (!det) {
-                        det = { problems: [], outputs: [], tools: new Set(), files: new Set(), turns: 0 };
+                        det = makeDet();
                         epDetailsBySession.set(sid, det);
                     }
-                    if (um.tool_name) det.tools.add(String(um.tool_name));
-                    const rawContent = String(um.content || "");
-                    if (um.role === "user" && rawContent.length >= 8) {
-                        const clean = extractRealUserText(rawContent);
-                        if (clean && !isNoiseTopicText(clean, { sessionId: sid })) {
-                            if (det.problems.length < 4 && !det.problems.includes(clean)) det.problems.push(clean);
-                            collectFileRefs(rawContent, det.files);
-                            const rawTs = num(um.timestamp);
-                            const tsMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
-                            if (tsMs) {
-                                const d = localDateKey(tsMs);
-                                if (!msgTopicsBySession.has(sid)) msgTopicsBySession.set(sid, new Map());
-                                const byDay = msgTopicsBySession.get(sid);
-                                if (!byDay.has(d)) byDay.set(d, []);
-                                const list = byDay.get(d);
-                                if (list.length < 4 && !list.some(x => x.text === clean)) {
-                                    list.push({ date: d, ts: tsMs, text: clean });
-                                }
-                            }
+                    const userHit = pushDetailMsg(det, um, sid);
+
+                    const rawTs = num(um.timestamp);
+                    const tsMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+                    if (tsMs) {
+                        const d = localDateKey(tsMs);
+                        if (!epDetailsBySessionDay.has(sid)) epDetailsBySessionDay.set(sid, new Map());
+                        const dayMap = epDetailsBySessionDay.get(sid);
+                        let dayDet = dayMap.get(d);
+                        if (!dayDet) {
+                            dayDet = makeDet();
+                            dayMap.set(d, dayDet);
                         }
-                    } else if (um.role === "assistant") {
-                        det.turns++;
-                        if (rawContent.trim().length >= 35) {
-                            det.outputs.push(rawContent);
-                            collectFileRefs(rawContent, det.files);
+                        pushDetailMsg(dayDet, um, sid);
+
+                        if (userHit?.clean) {
+                            if (!msgTopicsBySession.has(sid)) msgTopicsBySession.set(sid, new Map());
+                            const byDay = msgTopicsBySession.get(sid);
+                            if (!byDay.has(d)) byDay.set(d, []);
+                            const list = byDay.get(d);
+                            if (list.length < 4 && !list.some(x => x.text === userHit.clean)) {
+                                list.push({ date: d, ts: tsMs, text: userHit.clean });
+                            }
                         }
                     }
                 }
@@ -997,11 +1129,12 @@ async function collectHermesSessions(home, env, sinceMs, cache = null) {
                     msgWeightsBySession.get(sid) || null
                 );
 
-                // Extract substantive non-cron topics & structured session episode
+                // Extract substantive non-cron topics & structured session episodes
                 const topics = [];
                 const proj = normalizeProjectName(workspace ? path.basename(workspace) : "");
                 const isCron = /^cron_/i.test(sid);
                 let episode = null;
+                const dayEpisodes = [];
                 if (!isCron) {
                     const cleanTitle = r.title ? sanitizeTopic(r.title, 180) : "";
                     if (cleanTitle && !isNoiseTopicText(cleanTitle, { sessionId: sid })) {
@@ -1020,37 +1153,191 @@ async function collectHermesSessions(home, env, sinceMs, cache = null) {
                             }
                         }
                     }
-                    const det = epDetailsBySession.get(sid);
-                    if (det) {
-                        episode = buildSessionEpisode({
-                            source: "hermes",
-                            sessionId: sid,
-                            workspace,
-                            lastActive: activeTs,
-                            startedAt: startTs || activeTs,
-                            titleHint: cleanTitle,
-                            problems: det.problems,
-                            toolsUsed: [...det.tools],
-                            filesTouched: [...det.files],
-                            outputs: det.outputs,
-                            turns: det.turns,
-                            dailyBuckets,
-                        });
+                    const dayMap = epDetailsBySessionDay.get(sid);
+                    const multiDayKeys = dayMap ? [...dayMap.keys()].sort().slice(-14) : [];
+                    if (multiDayKeys.length > 1) {
+                        // Long multi-day Hermes thread: emit one clean episode per active day so each day's context survives!
+                        for (const dayKey of multiDayKeys) {
+                            const dDet = dayMap.get(dayKey);
+                            if (!dDet) continue;
+                            const dayBucket = dailyBuckets[dayKey] ? { [dayKey]: dailyBuckets[dayKey] } : {};
+                            const dayTitle = dDet.problems[dDet.problems.length - 1] || cleanTitle;
+                            const dayEp = buildSessionEpisode({
+                                source: "hermes",
+                                sessionId: profile !== "default" ? `${profile}:${sid}@${dayKey}` : `${sid}@${dayKey}`,
+                                workspace,
+                                lastActive: dDet.lastTs || activeTs,
+                                startedAt: dDet.firstTs || dDet.lastTs || activeTs,
+                                titleHint: dayTitle,
+                                problems: dDet.problems.slice(-4),
+                                toolsUsed: [...dDet.tools],
+                                filesTouched: [...dDet.files],
+                                outputs: dDet.outputs,
+                                turns: dDet.turns,
+                                dailyBuckets: dayBucket,
+                            });
+                            if (dayEp) {
+                                dayEp.profile = profile;
+                                dayEpisodes.push(dayEp);
+                            }
+                        }
+                        if (dayEpisodes.length) {
+                            episode = dayEpisodes[dayEpisodes.length - 1];
+                        }
+                    }
+                    if (!dayEpisodes.length) {
+                        const det = epDetailsBySession.get(sid);
+                        if (det) {
+                            episode = buildSessionEpisode({
+                                source: "hermes",
+                                sessionId: profile !== "default" ? `${profile}:${sid}` : sid,
+                                workspace,
+                                lastActive: activeTs,
+                                startedAt: startTs || activeTs,
+                                titleHint: cleanTitle,
+                                problems: det.problems.slice(-4),
+                                toolsUsed: [...det.tools],
+                                filesTouched: [...det.files],
+                                outputs: det.outputs,
+                                turns: det.turns,
+                                dailyBuckets,
+                            });
+                            if (episode) episode.profile = profile;
+                        }
                     }
                 }
                 sessions.push({
                     source: "hermes",
                     sessionId: sid,
+                    profile,
                     workspace,
                     lastActive: activeTs,
                     dailyBuckets,
                     topics,
                     episode,
+                    episodes: dayEpisodes.length > 1 ? dayEpisodes : undefined,
                 });
             }
-        } catch { /* sqlite3 unavailable or locked */ }
+        } catch (err) {
+            errors.push(`${path.basename(dbPath)}: ${err?.message || String(err)}`);
+        }
     }
-    return { paths: existingDbs, sessions };
+    return { paths: existingDbs, sessions, errors };
+}
+
+/**
+ * 4b. Hermes & Orca Persistent Context Memory File Collector
+ * Scans curated Markdown memory files from:
+ *  - ~/.hermes/memories/*.md (MEMORY.md, USER.md, etc.) & profiles/<p>/memories/*.md
+ *  - customPaths.hermes/memories/*.md & profiles/<p>/memories/*.md
+ *  - ~/.orca/bots/<bot>/MEMORY.md & ~/.orca/bots/<bot>/memory/** /*.md
+ */
+function isBlankMemoryTemplate(text) {
+    if (typeof text !== "string") return true;
+    const stripped = text
+        .replace(/^#+\s.*$/gm, "")
+        .replace(/One line per fact,\s*newest first\.\s*Longer notes go in memory\/<topic>\.md\.?/gi, "")
+        .replace(/Describe\s+\w+\s+here:[^\n]*/gi, "")
+        .replace(/[^\p{L}\p{N}]+/gu, "")
+        .trim();
+    return stripped.length < 24;
+}
+
+function collectHermesMemories(home, env, customPath = "") {
+    const out = [];
+    const seenFiles = new Set();
+    const MAX_MEM_FILE_BYTES = 128 * 1024;
+    const MAX_CONTENT_CHARS = 10_000;
+
+    const addMemoryFile = (filePath, { kind, profile, relPath }) => {
+        if (!filePath || !fs.existsSync(filePath)) return;
+        let resolved;
+        try {
+            resolved = fs.realpathSync(filePath);
+        } catch {
+            resolved = path.resolve(filePath);
+        }
+        if (seenFiles.has(resolved)) return;
+        seenFiles.add(resolved);
+        try {
+            const st = fs.statSync(resolved);
+            if (!st.isFile() || st.size < 20 || st.size > MAX_MEM_FILE_BYTES) return;
+            const raw = fs.readFileSync(resolved, "utf8");
+            if (isBlankMemoryTemplate(raw)) return;
+            const cleaned = raw
+                .replace(/<private>[\s\S]*?<\/private>/gi, "[已脱敏隐私块]")
+                .replace(SECRET_PATTERN, "[REDACTED]")
+                .replace(/\r\n/g, "\n")
+                .trim()
+                .slice(0, MAX_CONTENT_CHARS);
+            if (!cleaned || isBlankMemoryTemplate(cleaned)) return;
+            const normRel = relPath.replace(/\\/g, "/");
+            const baseName = path.basename(normRel, ".md");
+            const firstHeading = (cleaned.match(/^#\s+(.+)$/m)?.[1] || "").trim();
+            const isUserProfile = /(?:^|\/)user\.md$/i.test(normRel);
+            const titleLabel = firstHeading && !/^memory$/i.test(firstHeading)
+                ? `${baseName} · ${firstHeading}`.slice(0, 72)
+                : normRel;
+            const hash = createHash("sha256").update(`${profile}|${normRel}|${cleaned}`).digest("hex").slice(0, 16);
+            out.push({
+                source: "hermes",
+                kind,
+                profile,
+                relPath: normRel,
+                filePath: resolved,
+                title: titleLabel,
+                content: cleaned,
+                hash,
+                mtimeMs: Math.round(st.mtimeMs),
+                bank: isUserProfile ? "opinion" : "world",
+            });
+        } catch { /* ignore unreadable memory file */ }
+    };
+
+    const scanMemoriesDir = (memDir, profile, kind) => {
+        if (!memDir || !fs.existsSync(memDir)) return;
+        const files = walkFiles(
+            memDir,
+            name => /\.md$/i.test(name) && !name.startsWith(".") && !/\.bak\b/i.test(name),
+            { maxDepth: 3, maxFiles: 40 }
+        );
+        for (const f of files) {
+            const rel = path.relative(memDir, f.path);
+            addMemoryFile(f.path, { kind, profile, relPath: rel });
+        }
+    };
+
+    const scanHermesHome = (rootDir, prefix = "") => {
+        if (!rootDir || !fs.existsSync(rootDir)) return;
+        let dir = rootDir;
+        try {
+            if (fs.statSync(rootDir).isFile()) dir = path.dirname(rootDir);
+        } catch { return; }
+        scanMemoriesDir(path.join(dir, "memories"), prefix || "default", "hermes_memory");
+        const profilesDir = path.join(dir, "profiles");
+        for (const ent of safeReaddir(profilesDir)) {
+            if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+            const profLabel = prefix ? `${prefix}/${ent.name}` : `profile:${ent.name}`;
+            scanMemoriesDir(path.join(profilesDir, ent.name, "memories"), profLabel, "hermes_memory");
+        }
+    };
+
+    if (typeof customPath === "string" && customPath.trim()) {
+        scanHermesHome(customPath.trim(), "custom");
+    }
+    scanHermesHome(env.HERMES_HOME || path.join(home, ".hermes"), "");
+
+    // Scan Orca-managed Hermes / Agent bot memories (~/.orca/bots/<bot>/MEMORY.md & memory/**/*.md)
+    const orcaBotsDir = path.join(env.ORCA_HOME || path.join(home, ".orca"), "bots");
+    for (const ent of safeReaddir(orcaBotsDir)) {
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        const botDir = path.join(orcaBotsDir, ent.name);
+        const profile = `orca:${ent.name}`;
+        addMemoryFile(path.join(botDir, "MEMORY.md"), { kind: "orca_memory", profile, relPath: "MEMORY.md" });
+        scanMemoriesDir(path.join(botDir, "memory"), profile, "orca_memory");
+    }
+
+    return out.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0)).slice(0, 60);
 }
 
 /**
@@ -1200,8 +1487,7 @@ async function collectWorkBuddySessions(home, env, customPath, sinceMs, cache = 
     for (const dbPath of dbCandidates) {
         const sql = `SELECT s.id, s.cwd, COALESCE(NULLIF(s.custom_title,''), s.title) AS title, s.created_at, COALESCE(s.last_activity_at, s.updated_at, s.created_at) AS ts, COALESCE(u.used, 0) AS used_tokens FROM sessions s LEFT JOIN session_usage u ON u.session_id = s.id WHERE s.deleted_at IS NULL ORDER BY ts DESC LIMIT 500;`;
         try {
-            const { stdout } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, sql], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-            const rows = JSON.parse(stdout || "[]");
+            const rows = await querySqliteReadOnly(dbPath, sql, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
             for (const r of rows) {
                 const rawTs = num(r.ts);
                 const ts = rawTs > 1e12 ? rawTs : rawTs * 1000;
@@ -1327,12 +1613,10 @@ async function collectT3CodeSessions(home, env, customPath, sinceMs) {
         const sqlV1 = `SELECT t.thread_id AS id, t.title, t.updated_at, t.created_at, p.workspace_root AS cwd FROM projection_threads t LEFT JOIN projection_projects p ON p.project_id = t.project_id WHERE t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 400;`;
         let rows = [];
         try {
-            const { stdout } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, sqlV2], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-            rows = JSON.parse(stdout || "[]");
+            rows = await querySqliteReadOnly(dbPath, sqlV2, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
         } catch {
             try {
-                const { stdout } = await execFileAsync("sqlite3", ["-readonly", "-json", dbPath, sqlV1], { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-                rows = JSON.parse(stdout || "[]");
+                rows = await querySqliteReadOnly(dbPath, sqlV1, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
             } catch { /* ignore */ }
         }
         for (const r of rows) {
@@ -1492,16 +1776,22 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
         status: agFiles.length ? "ok" : (agRoots.length ? "empty" : "missing"),
     };
 
-    // 4. Hermes
-    const hermesRes = await collectHermesSessions(home, env, minMtimeMs, cache);
+    // 4. Hermes (sessions + persistent MEMORY.md / USER.md / Orca Hermes memories)
+    const hermesRes = await collectHermesSessions(home, env, customPaths.hermes, minMtimeMs, cache);
+    const hermesMemories = collectHermesMemories(home, env, customPaths.hermes);
     allSessions.push(...hermesRes.sessions);
+    const hermesPaths = [...new Set([...hermesRes.paths, ...hermesMemories.map(m => path.dirname(m.filePath))])];
     diagnostics.hermes = {
         source: "hermes", label: SOURCE_LABELS.hermes,
-        paths: hermesRes.paths,
-        filesScanned: hermesRes.paths.length,
+        paths: hermesPaths,
+        filesScanned: hermesRes.paths.length + hermesMemories.length,
         sessionsFound: hermesRes.sessions.length,
-        lastActive: hermesRes.sessions[0]?.lastActive || 0,
-        status: hermesRes.sessions.length ? "ok" : (hermesRes.paths.length ? "empty" : "missing"),
+        memoryFiles: hermesMemories.length,
+        lastActive: Math.max(hermesRes.sessions[0]?.lastActive || 0, hermesMemories[0]?.mtimeMs || 0),
+        status: (hermesRes.sessions.length || hermesMemories.length)
+            ? "ok"
+            : (hermesRes.errors?.length ? "error" : (hermesPaths.length ? "empty" : "missing")),
+        ...(hermesRes.errors?.length ? { error: hermesRes.errors.join("; ").slice(0, 240) } : {}),
     };
 
     // 5. DSH
@@ -1579,7 +1869,11 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     const allDailyTokens = {};
     const episodes = [];
     for (const sess of allSessions) {
-        if (sess.episode) episodes.push(sess.episode);
+        if (Array.isArray(sess.episodes) && sess.episodes.length) {
+            episodes.push(...sess.episodes);
+        } else if (sess.episode) {
+            episodes.push(sess.episode);
+        }
         for (const [d, b] of Object.entries(sess.dailyBuckets || {})) {
             if (b?.tokens > 0) allDailyTokens[d] = (allDailyTokens[d] || 0) + b.tokens;
         }
@@ -1591,7 +1885,7 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     }
     episodes.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
 
-    // Persist compact unified 8-tool summary (including structured session episodes) for standalone CLI fallback
+    // Persist compact unified 8-tool summary (including structured session episodes & Hermes persistent memories) for standalone CLI fallback
     const recentTopicObj = {};
     for (const d of [...topicsByDate.keys()].sort().slice(-30)) {
         recentTopicObj[d] = topicsByDate.get(d).slice(0, 25);
@@ -1600,13 +1894,15 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
         updatedAt: now,
         dailyTokens: allDailyTokens,
         topicsByDate: recentTopicObj,
-        episodes: episodes.slice(0, 120),
+        episodes: episodes.slice(0, 150),
+        hermesMemories: hermesMemories.slice(0, 60),
     });
     cache.flush();
 
     return {
         sessions: allSessions,
         episodes,
+        hermesMemories,
         today: buildWindowReport(allSessions, todayKey),
         week: buildWindowReport(allSessions, weekStart),
         dailyTokens: allDailyTokens,
@@ -1621,6 +1917,9 @@ module.exports = {
     SOURCES,
     SOURCE_LABELS,
     collectAllNative,
+    collectHermesSessions,
+    collectHermesMemories,
+    querySqliteReadOnly,
     buildWindowReport,
     createFileCache,
     allocateCumulativeSessionBuckets,

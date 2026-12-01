@@ -1,7 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
-const { homedir } = require("node:os");
+const { homedir, hostname } = require("node:os");
 const { createCognitiveMemoryEngine, isoWeekKey } = require("./memory-core");
 
 function readJsonSafe(filePath, fallback) {
@@ -12,8 +12,8 @@ function readJsonSafe(filePath, fallback) {
     }
 }
 
-function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, home = homedir() }) {
-    const engine = createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, home });
+function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getDeviceName = () => hostname(), home = homedir() }) {
+    const engine = createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getDeviceName, home });
     let state = {
         phase: "idle",
         archiveDir: getArchiveDir(),

@@ -24,3 +24,4 @@ jobs:
           node qlex-client/scripts/test-memory-framework.mjs
           node qlex-client/scripts/test-v020-features.mjs
           node qlex-client/scripts/test-center-llm-memory.mjs
+          node qlex-client/scripts/test-hermes-context-sync.mjs

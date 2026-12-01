@@ -17,7 +17,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const { createHash, randomUUID } = require("node:crypto");
-const { homedir } = require("node:os");
+const { homedir, hostname } = require("node:os");
 let _consolidator = null;
 try {
     _consolidator = require("./memory-consolidator");
@@ -36,7 +36,7 @@ const VALID_LEVELS = new Set(["L0", "L1", "L2"]);
 const VALID_TIERS = new Set(["working", "episodic", "semantic", "procedural"]);
 const VALID_LAYERS = new Set(["all", "memory", "observation", "lesson"]);
 const VALID_FORMATS = new Set(["compact", "narrative", "full"]);
-const VALID_ORIGIN_CHANNELS = new Set(["user", "agent", "tool", "import", "shared", "episode"]);
+const VALID_ORIGIN_CHANNELS = new Set(["user", "agent", "tool", "import", "shared", "episode", "hermes-memory"]);
 const SINGLE_VALUED_PREDICATES = new Set([
     "uses_framework",
     "uses_theme",
@@ -890,8 +890,16 @@ function rollupRecords(kind, key, days) {
 /**
  * Create a Cognitive Memory Engine bound to a root directory (works in Electron & standalone CLI)
  */
-function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, home = homedir() } = {}) {
+function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getDeviceName, home = homedir() } = {}) {
     const resolveRoot = () => (typeof getArchiveDir === "function" ? getArchiveDir() : resolveDefaultMemoryDir(home));
+    const resolveLocalDevice = () => {
+        try {
+            const raw = typeof getDeviceName === "function" ? getDeviceName() : hostname();
+            return sanitizeSnippet(String(raw || ""), 64);
+        } catch {
+            return "";
+        }
+    };
 
     function pathsOf(root = resolveRoot()) {
         return {
@@ -1441,13 +1449,14 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             matched = itemStore.items.find(it => it.status === "active" && it.factKey && it.factKey === factKey) || null;
             if (matched) matchReason = "fact_key";
         }
+        const exactFactKeyOnly = originChannel === "hermes-memory" && Boolean(factKey);
         for (const cand of candidates) {
             const candTokens = tokenize(`${cand.title} ${cand.l1} ${(cand.tags || []).join(" ")}`);
             const sim = jaccardSimilarity(newTokens, candTokens);
             if (sim >= 0.35 && (!matched || cand.id !== matched.id)) {
                 similarCandidates.push({ id: cand.id, uri: `qlex://items/${cand.id}`, title: cand.title, bank: cand.bank, similarity: Number(sim.toFixed(2)) });
             }
-            if (!matched && (cand.bank === bank || factKey)) {
+            if (!matched && !exactFactKeyOnly && cand.originChannel !== "hermes-memory" && (cand.bank === bank || factKey)) {
                 if (sim > bestSim) {
                     bestSim = sim;
                     bestCand = cand;
@@ -2021,6 +2030,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 layer: resolveMemoryLayer(item),
                 memoryType: item.memoryType || "fact",
                 originChannel: item.originChannel || "agent",
+                source: item.source || "",
+                originDevice: item.originDevice || "",
                 scope: item.scope,
                 project: item.project || "",
                 category: item.category,
@@ -2513,9 +2524,15 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const { byDate: topicsByDate, hits, misses, resources } = extractHistoryTopicsByDate(home, cache);
         const fallbackDailyTokens = new Map();
         const sessionEpisodes = [];
+        const hermesMemories = [];
+        const localDevice = resolveLocalDevice();
         if (typeof getSessionEpisodes === "function") {
             const liveEps = getSessionEpisodes();
             if (Array.isArray(liveEps)) sessionEpisodes.push(...liveEps.filter(Boolean));
+        }
+        if (typeof getHermesMemories === "function") {
+            const liveHms = getHermesMemories();
+            if (Array.isArray(liveHms)) hermesMemories.push(...liveHms.filter(Boolean));
         }
         // Merge unified multi-agent topics from native collectors (desktop callback or CLI fallback reading desktop collector-cache.json)
         if (typeof getTopicsByDate === "function") {
@@ -2531,7 +2548,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 }
             }
         } else {
-            // CLI fallback: read QLEX desktop's collector-cache.json (including nativeSummary & structured session episodes!)
+            // CLI fallback: read QLEX desktop's collector-cache.json (including nativeSummary, structured session episodes & Hermes memories!)
             const cacheCandidates = [
                 path.join(home, "Library", "Application Support", "QLEX", "collector-cache.json"),
                 path.join(home, "AppData", "Roaming", "QLEX", "collector-cache.json"),
@@ -2545,6 +2562,10 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     const ns = colCache.nativeSummary;
                     if (Array.isArray(ns.episodes) && !sessionEpisodes.length) {
                         sessionEpisodes.push(...ns.episodes.filter(Boolean));
+                        foundAny = true;
+                    }
+                    if (Array.isArray(ns.hermesMemories) && !hermesMemories.length) {
+                        hermesMemories.push(...ns.hermesMemories.filter(Boolean));
                         foundAny = true;
                     }
                     if (ns.dailyTokens && typeof ns.dailyTokens === "object") {
@@ -2619,11 +2640,62 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             else resStore.resources.push(r);
         }
 
+        // Core Ingestion Path 0: Child-Node Hermes & Orca Persistent Context Memories (MEMORY.md, USER.md, memory/*.md)
+        // Keyed per-device + profile + relative path so every node's Hermes context syncs cleanly to Center without colliding.
+        cache.hermesMemoryHashes ||= {};
+        let ingestedItems = 0;
+        const devSlug = slugify(localDevice || "local");
+        for (const hm of hermesMemories) {
+            if (!hm || !hm.content || !hm.relPath) continue;
+            const prof = sanitizeSnippet(hm.profile || "default", 48);
+            const rel = sanitizeSnippet(hm.relPath, 96);
+            const hmKey = `${devSlug}:${prof}:${rel}`;
+            const sigHash = hm.hash || createHash("sha256").update(`${hmKey}|${hm.content}`).digest("hex").slice(0, 16);
+            const factKey = slugify(`hermes-memory:${devSlug}:${prof}:${rel}`);
+            const hasActiveCopy = itemStore.items.some(it => it.status === "active" && it.factKey === factKey);
+            if (cache.hermesMemoryHashes[hmKey] === sigHash && hasActiveCopy) continue;
+            cache.hermesMemoryHashes[hmKey] = sigHash;
+            const bank = hm.bank === "opinion" ? "opinion" : "world";
+            const devPrefix = localDevice ? `${localDevice} · ` : "";
+            const title = sanitizeSnippet(`[Hermes · ${devPrefix}${prof}] ${hm.title || rel}`, 88);
+            const summaryLine = sanitizeSnippet(hm.content.replace(/^#+\s*/gm, "").replace(/\n+/g, "；"), 140);
+            const l0 = sanitizeSnippet(`${title}｜${summaryLine}`, 160);
+            const l1 = [
+                `${title}（节点：${localDevice || "本机"} · 文件：${rel}）`,
+                hm.content.slice(0, 720).trim() + (hm.content.length > 720 ? "…" : ""),
+            ].join("\n");
+            const l2 = [
+                `### Hermes 上下文记忆`,
+                `- **来源节点**：${localDevice || "本机"} · **实例**：${prof} · **文件**：${rel}`,
+                "",
+                hm.content,
+            ].join("\n");
+            retain({
+                title,
+                content: l2,
+                l0,
+                l1,
+                l2,
+                bank,
+                tier: "semantic",
+                memoryType: bank === "opinion" ? "preference" : "context",
+                originChannel: "hermes-memory",
+                originDevice: localDevice,
+                source: "hermes",
+                agent: prof,
+                scope: "user",
+                factKey,
+                timestamp: hm.mtimeMs || Date.now(),
+                tags: ["hermes", "hermes-memory", prof, localDevice].filter(Boolean),
+                confidence: 0.94,
+            }, { _itemStore: itemStore, _graphStore: graphStore, _deferPersist: true });
+            ingestedItems++;
+        }
+
         // Core Ingestion Path 1: Structured Per-Session Project Episodes (项目主题 / 问题 / 过程 / 产出)
         // Keyed by `factKey: session:<source>:<sessionId>` so ongoing sessions evolve via SUPERSEDE without duplicate bloat!
         cache.episodeHashes ||= {};
         const episodesByDate = new Map();
-        let ingestedItems = 0;
         const seenEpKey = new Set();
         for (const ep of sessionEpisodes) {
             if (!ep || !ep.sessionId || !ep.source) continue;
@@ -2652,12 +2724,14 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 tier: "episodic",
                 memoryType: "episode",
                 originChannel: "episode",
+                originDevice: localDevice,
                 source: ep.source,
+                agent: ep.profile || "",
                 project: formatted.project,
                 scope: formatted.scope,
                 factKey: formatted.factKey,
                 timestamp: formatted.timestamp,
-                tags: formatted.tags,
+                tags: [...formatted.tags, ep.profile && ep.profile !== "default" ? ep.profile : ""].filter(Boolean),
             }, { _itemStore: itemStore, _graphStore: graphStore, _deferPersist: true });
             ingestedItems++;
         }
@@ -3338,10 +3412,11 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     }
                 }
 
-                // Apply prunes (never prune newly created items)
+                // Apply prunes (never prune newly created items or curated child-node Hermes context memories)
                 for (const pr of (plan.prunes || []).slice(0, 40)) {
                     if (!pr?.id || createdIds.has(pr.id)) continue;
                     const target = itemById.get(pr.id);
+                    if (target && target.originChannel === "hermes-memory") continue;
                     if (target && target.status === "active" && retireAs(target, "deleted", pr.reason || "pruned by center LLM")) {
                         prunedCount++;
                     }
@@ -3404,6 +3479,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     const dup = activeRuleList[j];
                     if (dup.status !== "active") continue;
                     if (keep.bank !== dup.bank) continue;
+                    if ((keep.originChannel === "hermes-memory" || dup.originChannel === "hermes-memory") && (keep.factKey || "") !== (dup.factKey || "")) continue;
                     if ((keep.project || "").toLowerCase() !== (dup.project || "").toLowerCase()) continue;
                     const sim = jaccardSimilarity(getToks(keep), getToks(dup));
                     if (sim >= 0.72) {
@@ -3571,8 +3647,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     continue;
                 }
                 if (it.bank === "observation" || it.bank === "mental_model") continue;
-                // Structured session episodes (主题/问题/过程/产出) are curated project memories, never empty-shell chat noise
-                if (it.originChannel === "episode" || it.memoryType === "episode") continue;
+                // Structured session episodes & curated Hermes/Orca memory files are protected from chat-shell noise eviction
+                if (it.originChannel === "episode" || it.memoryType === "episode" || it.originChannel === "hermes-memory") continue;
                 if (!isAutoIngested) continue;
 
                 const text = String(it.l2 || it.l1 || it.title || "").trim();
@@ -3608,6 +3684,9 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 for (let j = i + 1; j < liveNonRefl.length; j++) {
                     const b = liveNonRefl[j];
                     if (supersededInPass.has(b.id)) continue;
+                    if (a.originChannel === "hermes-memory" || b.originChannel === "hermes-memory") {
+                        if ((a.factKey || "") !== (b.factKey || "")) continue;
+                    }
                     const sameText = a.l2.trim().toLowerCase() === b.l2.trim().toLowerCase();
                     const sim = sameText ? 1 : jaccardSimilarity(dedupTokMap.get(a.id), dedupTokMap.get(b.id));
                     if (sim >= 0.85) {

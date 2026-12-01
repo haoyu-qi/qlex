@@ -245,6 +245,17 @@ function createUsageCollector({ home = homedir(), env = process.env, run = exec,
         history,
         getTopicsByDate: () => lastNative?.topicsByDate || new Map(),
         getSessionEpisodes: () => lastNative?.episodes || [],
+        getHermesMemories: () => lastNative?.hermesMemories || [],
+        getMemorySignalDigest: () => {
+            if (!lastNative) return "";
+            const eps = (lastNative.episodes || []).slice(0, 150)
+                .map(e => `${e.source}:${e.sessionId}:${e.lastActive || 0}:${e.turns || 0}`)
+                .join("|");
+            const hms = (lastNative.hermesMemories || [])
+                .map(m => `${m.profile}:${m.relPath}:${m.hash}`)
+                .join("|");
+            return `${eps}#${hms}`;
+        },
         snapshot: () => state,
     };
 }

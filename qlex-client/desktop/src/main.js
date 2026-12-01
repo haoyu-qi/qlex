@@ -230,7 +230,8 @@ async function runUnifiedSync() {
                 await pairing.refresh().catch(() => {});
             }
 
-            // 1. Local Cognitive Memory Compression first so newly captured memories push to Center immediately
+            // 1. Refresh native collectors (Hermes/Codex/DSH/Antigravity + MEMORY.md) & compress first so new context pushes to Center immediately
+            await usage.refresh().catch(err => console.warn("QLEX usage refresh warning:", err?.message || err));
             if (snap.memoryAutoCompress !== false) {
                 await memoryArchive.compressNow();
             }
@@ -1263,10 +1264,11 @@ function registerHandlers() {
             return broadcastState(undefined, { force: true });
         },
         "qlex:sync-memory-now": async () => {
+            await usage.refresh().catch(err => console.warn("QLEX usage refresh before memory sync:", err?.message || err));
             await memoryArchive.compressNow();
             let remote = null;
             if (pairing.view().mode === "endpoint") {
-                remote = await pairing.syncMemory();
+                remote = await pairing.syncMemory({ reason: "manual" });
             }
             return { remote, state: broadcastState(undefined, { force: true }) };
         },
@@ -1443,6 +1445,8 @@ else {
             getUsageSnapshot: () => usage.snapshot(),
             getTopicsByDate: () => usage.getTopicsByDate(),
             getSessionEpisodes: () => usage.getSessionEpisodes(),
+            getHermesMemories: () => usage.getHermesMemories(),
+            getDeviceName: () => (0, node_os_1.hostname)(),
         });
         tailscale = createTailscaleManager({
             dataDir: userDataDir,
@@ -1509,7 +1513,9 @@ else {
                 electron_1.screen.on(event, edgeDock.reposition);
             tailscale.startLanDiscovery();
             void tailscale.refreshAndDiscover().catch(console.warn);
+            let lastMemorySignalDigest = "";
             void usage.refresh().then(async () => {
+                lastMemorySignalDigest = usage.getMemorySignalDigest();
                 if (store.snapshot().memoryAutoCompress !== false) {
                     await memoryArchive.compressNow();
                 }
@@ -1518,7 +1524,21 @@ else {
                 }
                 broadcastState();
             }).catch(console.warn);
-            setInterval(() => void usage.refresh().catch(console.warn), 300_000).unref();
+            setInterval(() => {
+                void usage.refresh().then(async () => {
+                    const nextDigest = usage.getMemorySignalDigest();
+                    if (nextDigest && nextDigest !== lastMemorySignalDigest) {
+                        lastMemorySignalDigest = nextDigest;
+                        if (store.snapshot().memoryAutoCompress !== false) {
+                            await memoryArchive.compressNow();
+                        }
+                        if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected") {
+                            await pairing.syncMemory({ reason: "auto-ingest" }).catch(console.warn);
+                        }
+                        broadcastState();
+                    }
+                }).catch(console.warn);
+            }, 300_000).unref();
             setInterval(() => void tailscale.refreshAndDiscover().catch(console.warn), 45_000).unref();
             setInterval(() => {
                 if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected") {
