@@ -65,15 +65,36 @@ let editingProject = "";
 let projectDetail = "";
 let sessionSource = "";
 let sessionLimit = 60;
-let memoryCategory = "daily";
+let memoryCategory = "graph";
 let memoryPreview = null;
 let memoryRecallQuery = "";
 let memoryRecallLevel = "L1";
-let memoryRecallLayer = "all";
-let memoryRecallBudget = 0;
+let memoryRecallLayer = "conclusion";
+let memoryRecallBudget = 2048;
+let memoryRecallMinScore = 0.25;
 let memoryRecallResult = null;
 let memoryRetainOpen = false;
 let memoryLlmConfigOpen = false;
+let memoryEmbeddingConfigOpen = false;
+let galaxyInstance = null;
+let galaxyHostEl = null;
+let galaxyData = null;
+let galaxyLoading = false;
+let galaxyFullscreen = false;
+let galaxySelectedNode = null;
+let galaxySelectedNeighbors = [];
+const galaxyOpts = {
+    layout: "galaxy",
+    depthMode: "all",
+    showEntities: true,
+    showSemanticEdges: true,
+    showTemporalEdges: true,
+    showRollups: false,
+    roam: false,
+    searchQuery: "",
+    labelMode: "auto",
+    timelineIndex: -1,
+};
 let noticeTimer = null;
 let pendingDestination = null;
 let lastAppearanceFp = "";
@@ -1105,11 +1126,196 @@ function renderLStage() {
     `);
 }
 
-/* ---- E Stage: Engram (Cognitive Memory Engine, Graph, Recall, Reader) ---- */
+/* ---- E Stage: Engram (Cognitive Memory Engine v3.5, 3D Galaxy, Recall, Reader) ---- */
+function destroyGalaxyInstance() {
+    if (galaxyInstance) {
+        try { galaxyInstance.destroy(); } catch { /* ignore */ }
+        galaxyInstance = null;
+        galaxyHostEl = null;
+    }
+}
+
+function updateGalaxyInspectorDom() {
+    const box = document.querySelector("#galaxyInspectorBox");
+    if (!box) return;
+    if (!galaxySelectedNode) {
+        box.innerHTML = `<div class="muted-note" style="margin:0">左键拖拽旋转 · 滚轮缩放 · 右键/Shift 拖拽平移 · 点击任意星体聚焦 1-hop / 2-hop 邻域</div>`;
+        return;
+    }
+    const nd = galaxySelectedNode;
+    const nbs = (galaxySelectedNeighbors || []).slice(0, 8);
+    const canRead = nd.uri && (nd.uri.startsWith("qlex://items/") || nd.uri.startsWith("qlex://rollups/"));
+    box.innerHTML = `
+      <div class="galaxy-inspector-head">
+        <span class="galaxy-inspector-title">${esc(nd.title || nd.label)}</span>
+        <div class="btn-row" style="gap:4px">
+          ${canRead ? `<button type="button" class="glass-btn sm primary" data-browse-uri="${esc(nd.uri)}">查看全文 L2</button>` : ""}
+          <button type="button" class="glass-btn sm" data-action="galaxy-reset">取消聚焦</button>
+        </div>
+      </div>
+      <div class="galaxy-inspector-sub">${esc(nd.l1 || nd.l0 || "")}</div>
+      ${nbs.length ? `
+        <div class="galaxy-neighbors">
+          ${nbs.map(({ node, edge }) => `<button type="button" class="mini-pill clickable" data-galaxy-focus="${esc(node.id)}" title="${esc(edge.predicate || edge.kind)}">${esc(node.label)}</button>`).join("")}
+        </div>
+      ` : ""}
+    `;
+}
+
+async function refreshGalaxyData({ force = false } = {}) {
+    if (galaxyLoading && !force) return;
+    galaxyLoading = true;
+    try {
+        const res = await window.qlex.memoryGraph3D({
+            includeRollups: galaxyOpts.showRollups,
+            includeEntities: galaxyOpts.showEntities,
+            includeSemanticEdges: galaxyOpts.showSemanticEdges,
+            includeHistory: galaxyOpts.showTemporalEdges,
+        });
+        galaxyData = res;
+        galaxyOpts.timelineIndex = -1;
+        if (galaxyInstance) {
+            galaxyInstance.setData(res);
+            galaxyInstance.setOptions({ ...galaxyOpts, asOfTs: null });
+        }
+        const statEl = document.querySelector("#galaxyStatsBadge");
+        if (statEl && res?.stats) {
+            statEl.textContent = `${res.stats.totalNodes} 星体 · ${res.stats.totalEdges} 轨道 · ${res.stats.semanticEdges} 语义边`;
+        }
+        const tlWrap = document.querySelector("#galaxyTimelineWrap");
+        if (tlWrap && res?.timeline?.dates?.length > 1) {
+            const dates = res.timeline.dates;
+            tlWrap.innerHTML = `
+              <span>时光轴</span>
+              <input id="galaxyTimelineSlider" type="range" min="0" max="${dates.length - 1}" value="${dates.length - 1}" />
+              <span id="galaxyTimelineLabel">${esc(dates[dates.length - 1])}</span>
+            `;
+        }
+    } catch (err) {
+        console.warn("QLEX 3D galaxy load error:", err);
+    } finally {
+        galaxyLoading = false;
+    }
+}
+
+function ensureGalaxyMounted() {
+    const host = document.querySelector("#galaxyCanvasHost");
+    if (!host || !window.QlexMemoryGalaxy3D) {
+        destroyGalaxyInstance();
+        return;
+    }
+    if (galaxyInstance && galaxyHostEl === host) {
+        galaxyInstance.setOptions({
+            ...galaxyOpts,
+            theme: state?.appearance?.themePreset === "porcelain" ? "light" : "auto",
+        });
+        galaxyInstance.resize();
+        return;
+    }
+    destroyGalaxyInstance();
+    galaxyHostEl = host;
+    galaxyInstance = window.QlexMemoryGalaxy3D.createMemoryGalaxy3D(host, {
+        ...galaxyOpts,
+        theme: state?.appearance?.themePreset === "porcelain" ? "light" : "auto",
+        onSelectNode: (node, neighbors) => {
+            galaxySelectedNode = node;
+            galaxySelectedNeighbors = neighbors || [];
+            updateGalaxyInspectorDom();
+        },
+        onDoubleClickNode: (node) => {
+            if (!node) return;
+            galaxyOpts.depthMode = galaxyOpts.depthMode === "1hop" ? "all" : "1hop";
+            galaxyInstance?.setOptions({ depthMode: galaxyOpts.depthMode });
+            updateGalaxyToolbarActiveState();
+        },
+    });
+    if (galaxyData) {
+        galaxyInstance.setData(galaxyData);
+        updateGalaxyInspectorDom();
+    } else {
+        void refreshGalaxyData();
+    }
+}
+
+function updateGalaxyToolbarActiveState() {
+    document.querySelectorAll("[data-galaxy-layout]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.galaxyLayout === galaxyOpts.layout);
+    });
+    document.querySelectorAll("[data-galaxy-depth]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.galaxyDepth === galaxyOpts.depthMode);
+    });
+    document.querySelectorAll("[data-galaxy-toggle]").forEach(btn => {
+        const k = btn.dataset.galaxyToggle;
+        btn.classList.toggle("active", Boolean(galaxyOpts[k]));
+    });
+}
+
+function renderGalaxyShellMarkup(cog, isFullscreen = false) {
+    const st = galaxyData?.stats;
+    const statLabel = st
+        ? `${st.totalNodes} 星体 · ${st.totalEdges} 轨道 · ${st.semanticEdges} 语义边`
+        : `${cog.activeConclusions ?? cog.activeItems} 结论 · ${cog.entities} 实体 · ${cog.activeEdges} 活跃边`;
+    const dates = galaxyData?.timeline?.dates || [];
+    const tlIdx = galaxyOpts.timelineIndex >= 0 && galaxyOpts.timelineIndex < dates.length ? galaxyOpts.timelineIndex : Math.max(0, dates.length - 1);
+    return `
+      <div class="galaxy-shell">
+        <div class="galaxy-toolbar">
+          <div class="seg-bar">
+            <button type="button" class="seg-btn ${galaxyOpts.layout === "galaxy" ? "active" : ""}" data-galaxy-layout="galaxy">✦ 星系</button>
+            <button type="button" class="seg-btn ${galaxyOpts.layout === "force3d" ? "active" : ""}" data-galaxy-layout="force3d">◎ 3D力导</button>
+            <button type="button" class="seg-btn ${galaxyOpts.layout === "planar2d" ? "active" : ""}" data-galaxy-layout="planar2d">⊞ 2D</button>
+          </div>
+          <div class="seg-bar">
+            <button type="button" class="seg-btn ${galaxyOpts.depthMode === "all" ? "active" : ""}" data-galaxy-depth="all">全局</button>
+            <button type="button" class="seg-btn ${galaxyOpts.depthMode === "1hop" ? "active" : ""}" data-galaxy-depth="1hop">1跳</button>
+            <button type="button" class="seg-btn ${galaxyOpts.depthMode === "2hop" ? "active" : ""}" data-galaxy-depth="2hop">2跳</button>
+          </div>
+          <button type="button" class="glass-btn sm ${galaxyOpts.showEntities ? "active" : ""}" data-galaxy-toggle="showEntities">实体</button>
+          <button type="button" class="glass-btn sm ${galaxyOpts.showSemanticEdges ? "active" : ""}" data-galaxy-toggle="showSemanticEdges">语义边</button>
+          <button type="button" class="glass-btn sm ${galaxyOpts.showTemporalEdges ? "active" : ""}" data-galaxy-toggle="showTemporalEdges">演进</button>
+          <button type="button" class="glass-btn sm ${galaxyOpts.showRollups ? "active" : ""}" data-galaxy-toggle="showRollups">原始星尘</button>
+          <button type="button" class="glass-btn sm ${galaxyOpts.roam ? "active" : ""}" data-galaxy-toggle="roam">漫游屏保</button>
+          <input id="galaxySearchInput" class="glass-input galaxy-search" type="search" value="${esc(galaxyOpts.searchQuery)}" placeholder="定位星体…" />
+          <button type="button" class="glass-btn sm" data-action="galaxy-reset" title="重置视角">⟲</button>
+          <button type="button" class="glass-btn sm" data-action="galaxy-refresh" title="刷新图谱数据">↻</button>
+          <button type="button" class="glass-btn sm" data-action="galaxy-fullscreen">${isFullscreen ? "退出全屏 ✕" : "全屏 ⤢"}</button>
+          ${!isFullscreen ? `<button type="button" class="glass-btn sm" data-read-memory="graph:graph">文本</button>` : ""}
+        </div>
+
+        <div class="galaxy-viewport-wrap">
+          <div class="galaxy-hud-top">
+            <div class="galaxy-legend">
+              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#a78bfa"></span>项目核</span>
+              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#f472b6"></span>心智模型</span>
+              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#38bdf8"></span>决策</span>
+              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#fbbf24"></span>偏好</span>
+              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#34d399"></span>教训</span>
+              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#94a3b8"></span>实体</span>
+            </div>
+            <span id="galaxyStatsBadge" class="mini-pill" style="background:rgba(12,16,30,0.66);color:#e2e8f0">${esc(statLabel)}</span>
+          </div>
+          <div id="galaxyCanvasHost" class="galaxy-canvas-host"></div>
+        </div>
+
+        <div id="galaxyTimelineWrap" class="galaxy-timeline-row">
+          ${dates.length > 1 ? `
+            <span>时光轴</span>
+            <input id="galaxyTimelineSlider" type="range" min="0" max="${dates.length - 1}" value="${tlIdx}" />
+            <span id="galaxyTimelineLabel">${esc(dates[tlIdx])}</span>
+          ` : `<span>双时态图谱：实时视图</span>`}
+        </div>
+
+        <div id="galaxyInspectorBox" class="galaxy-inspector">
+          <div class="muted-note" style="margin:0">左键拖拽旋转 · 滚轮缩放 · 右键/Shift 拖拽平移 · 点击任意星体聚焦 1-hop / 2-hop 邻域</div>
+        </div>
+      </div>
+    `;
+}
+
 function renderEStage() {
     const mem = state.memoryArchive || { counts: { daily: 0, weekly: 0, monthly: 0 }, items: { daily: [], weekly: [], monthly: [] } };
     const c = mem.counts || { daily: 0, weekly: 0, monthly: 0 };
-    const cog = mem.cognitive || { activeItems: 0, supersededItems: 0, entities: 0, activeEdges: 0, historicalEdges: 0, reflectionsCount: 0 };
+    const cog = mem.cognitive || { activeItems: 0, activeConclusions: 0, rollupsCount: 0, unconsolidatedRollups: 0, vectorIndexedCount: 0, embeddingModel: "qlex-multilingual-hash-v1", embeddingDimensions: 512, supersededItems: 0, entities: 0, activeEdges: 0, historicalEdges: 0, reflectionsCount: 0 };
     const temps = cog.temperatures || { hot: 0, warm: 0, cold: 0, dormant: 0 };
     const tiers = cog.tiers || { working: 0, episodic: 0, semantic: 0, procedural: 0 };
     const ms = state.memorySkill || { installedCount: 0, totalCount: 9 };
@@ -1118,6 +1324,8 @@ function renderEStage() {
     const cons = mem.consolidation || { revision: 0, pendingCount: 0, pendingDevices: [], syncedCenterRevision: 0 };
     const llmCfg = state.centerMemoryLlm || { enabled: true, preset: "deepseek", provider: "openai-compatible", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", scheduleMode: "slots", timeSlots: ["12:30", "18:30", "21:30"], intervalHours: 4, onlyWhenChanged: true, configured: false, hasApiKey: false, nextTriggerLabel: "—" };
     const llmPresets = state.llmProviderPresets || {};
+    const embCfg = state.memoryEmbedding || { enabled: true, preset: "siliconflow", provider: "openai-compatible", baseUrl: "https://api.siliconflow.cn/v1", model: "BAAI/bge-m3", dimensions: 0, minSemanticScore: 0.32, hasApiKey: false, externalConfigured: false, modeLabel: "内置多语言兜底" };
+    const embPresets = state.embeddingProviderPresets || {};
     const isEndpoint = net.mode === "endpoint";
     const llmTagCls = mem.phase === "consolidating" ? "blue" : isEndpoint ? (cons.syncedCenterRevision ? "ok" : "warn") : (llmCfg.configured && llmCfg.enabled ? "ok" : "warn");
     const llmTagText = mem.phase === "consolidating"
@@ -1125,6 +1333,44 @@ function renderEStage() {
         : isEndpoint
             ? (cons.syncedCenterRevision ? `同步中心 #${cons.syncedCenterRevision}` : "等待中心整理")
             : (llmCfg.configured && llmCfg.enabled ? `LLM #${cons.revision || 0}` : `规则 #${cons.revision || 0}`);
+
+    const embeddingConfigForm = memoryEmbeddingConfigOpen ? `
+      <form id="memoryEmbeddingForm" class="card" style="background:rgba(var(--sunken-rgb),0.42)">
+        <div class="card-head">
+          <span class="card-title">多语言向量模型配置（Hindsight 4 路检索）</span>
+          <button type="button" class="glass-btn sm" data-action="toggle-memory-embedding-config">收起</button>
+        </div>
+        <div class="btn-grid-2">
+          <select id="embPresetSelect" class="glass-select">
+            ${Object.values(embPresets).map(pr => `<option value="${esc(pr.id)}" ${embCfg.preset === pr.id ? "selected" : ""}>${esc(pr.label)}</option>`).join("")}
+          </select>
+          <select id="embProviderSelect" class="glass-select">
+            <option value="openai-compatible" ${embCfg.provider !== "builtin" ? "selected" : ""}>OpenAI 兼容 /embeddings</option>
+            <option value="builtin" ${embCfg.provider === "builtin" ? "selected" : ""}>内置零依赖多语言向量</option>
+          </select>
+        </div>
+        <input id="embBaseUrlInput" class="glass-input" value="${esc(embCfg.baseUrl || "")}" placeholder="Embedding API Base URL（如 https://api.siliconflow.cn/v1）" />
+        <div class="btn-grid-2">
+          <input id="embModelInput" class="glass-input" value="${esc(embCfg.model || "")}" placeholder="模型（如 BAAI/bge-m3 / text-embedding-v3）" />
+          <div class="secret-field">
+            <input id="embApiKeyInput" class="glass-input" type="password" autocomplete="off" placeholder="${embCfg.hasApiKey ? `已保存 ${esc(embCfg.apiKeyPreview)}（留空不改）` : "输入 API Key（Ollama/内置可留空）"}" />
+            <button type="button" class="secret-eye" data-toggle-secret="#embApiKeyInput" aria-pressed="false" aria-label="切换 API Key 显示" title="显示密钥">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/>
+                <circle cx="12" cy="12" r="2.6"/>
+                <path class="eye-slash" d="M4 20 20 4"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="submit" class="glass-btn sm primary">保存并应用</button>
+          <button type="button" class="glass-btn sm" data-action="test-memory-embedding">测试向量连通</button>
+          <button type="button" class="glass-btn sm" data-action="reindex-memory-embeddings">⟳ 重算全部历史向量</button>
+          ${embCfg.hasApiKey ? `<button type="button" class="glass-btn sm" data-action="clear-memory-embedding-key">清除 Key</button>` : ""}
+        </div>
+      </form>
+    ` : "";
 
     const llmConfigForm = (!isEndpoint && memoryLlmConfigOpen) ? `
       <form id="memoryLlmForm" class="card" style="background:rgba(var(--sunken-rgb),0.42)">
@@ -1190,7 +1436,7 @@ function renderEStage() {
     const centerConsolidationCard = `
       <div class="card">
         <div class="card-head">
-          <span class="card-title">${isEndpoint ? "全端共享记忆 · 中心权威同步" : "中心大模型记忆整理 · 全端共享"}</span>
+          <span class="card-title">${isEndpoint ? "全端共享记忆 · 中心权威同步" : "中心大模型记忆整理 · 蒸馏结论层"}</span>
           <span class="tag ${llmTagCls}">${esc(llmTagText)}</span>
         </div>
         ${isEndpoint ? `
@@ -1200,7 +1446,7 @@ function renderEStage() {
             <span class="mini-pill">来源 ${esc(cons.syncedCenterDevice || net.endpoint?.name || "中心点")}</span>
             <span class="mini-pill">${net.syncMeta?.lastMemorySync?.time ? `已同步 ${fmtShortTime(net.syncMeta.lastMemorySync.time)}` : (cons.syncedCenterAt ? `整理于 ${fmtTime(cons.syncedCenterAt)}` : "等待中心同步")}</span>
           </div>
-          <div class="muted-note">${esc(cons.lastSummary || "已自动开启 10s 中心新版本检测与 60s 定时双向同步：中心点完成整理后，本机将自动拉取并收敛为全端统一记忆。")}</div>
+          <div class="muted-note">${esc(cons.lastSummary || "定时采集仅落原始 Rollup 暂存，不再直写主库；中心整理后自动同步高纯度结论层。")}</div>
           <div class="btn-row">
             <button type="button" class="glass-btn sm primary" data-action="sync-memory-now">⟳ 立即同步中心记忆</button>
             <button type="button" class="glass-btn sm" data-action="read-consolidation-report">查看整理报告</button>
@@ -1208,14 +1454,14 @@ function renderEStage() {
         ` : `
           <div class="proj-meta-badges">
             <span class="mini-pill" style="color:var(--accent)">权威版 #${cons.revision || 0}</span>
-            <span class="mini-pill" style="${(cons.pendingCount || 0) > 0 ? "color:var(--orange)" : ""}">待整理 ${cons.pendingCount || 0} 条</span>
+            <span class="mini-pill" style="${(cog.unconsolidatedRollups || 0) > 0 ? "color:var(--orange)" : ""}">待提炼 Rollup ${cog.unconsolidatedRollups || 0}</span>
             <span class="mini-pill">触发 ${esc(llmCfg.nextTriggerLabel || "—")}</span>
             <span class="mini-pill">${esc(llmCfg.configured ? `${llmCfg.model}` : "未配 API（规则兜底）")}</span>
           </div>
           ${cons.lastError ? `<div class="muted-note" style="color:var(--red)">上次告警：${esc(cons.lastError)}</div>` : ""}
-          <div class="muted-note">${esc(cons.lastSummary || (llmCfg.configured ? `已配置 ${llmCfg.model}，将按 ${llmCfg.scheduleMode === "interval" ? `每 ${llmCfg.intervalHours} 小时` : (llmCfg.timeSlots || []).join(" / ")} 自动整理多端记忆并同步给所有接入点。` : "配置大模型 API 后，中心点将按时间段自动把全端记忆去重、消解冲突、提炼压缩后再同步给其他端。"))}</div>
+          <div class="muted-note">${esc(cons.lastSummary || "定时采集落原始 Rollup 暂存仓，由中心大模型/规则定时蒸馏为高密度结论并同步全端。")}</div>
           <div class="btn-row">
-            <button type="button" class="glass-btn sm primary" data-action="consolidate-memory-now"${mem.phase === "consolidating" ? " disabled" : ""}>${mem.phase === "consolidating" ? "大模型整理中…" : "✦ 立即大模型整理"}</button>
+            <button type="button" class="glass-btn sm primary" data-action="consolidate-memory-now"${mem.phase === "consolidating" ? " disabled" : ""}>${mem.phase === "consolidating" ? "大模型整理中…" : "✦ 立即蒸馏整理"}</button>
             <button type="button" class="glass-btn sm" data-action="toggle-memory-llm-config">⚙ 模型与时间段</button>
             <button type="button" class="glass-btn sm" data-action="read-consolidation-report">整理报告</button>
           </div>
@@ -1227,7 +1473,7 @@ function renderEStage() {
     const retainForm = memoryRetainOpen ? `
       <form id="memoryRetainForm" class="card" style="background:rgba(var(--sunken-rgb),0.38)">
         <div class="card-head">
-          <span class="card-title">写入原子记忆 (v3.0 · 支持 &lt;private&gt; 脱敏与 TTL)</span>
+          <span class="card-title">写入结论记忆 (v3.5 · 自动按项目主题打标)</span>
           <button type="button" class="glass-btn sm" data-action="toggle-retain-form">收起</button>
         </div>
         <input id="retainTitleInput" class="glass-input" placeholder="标题（可选，自动提取）" maxlength="90" />
@@ -1239,13 +1485,13 @@ function renderEStage() {
             <option value="experience">experience · 过程教训/排错</option>
             <option value="opinion">opinion · 偏好/长期约束</option>
           </select>
-          <input id="retainProjectInput" class="glass-input" placeholder="所属项目（可选）" maxlength="64" />
+          <input id="retainProjectInput" class="glass-input" placeholder="所属项目（稳定项目名）" maxlength="64" />
         </div>
         <div class="btn-grid-2">
           <input id="retainFactKeyInput" class="glass-input" placeholder="Fact Key（同 Key 自动 SUPERSEDE）" maxlength="64" />
           <input id="retainTtlInput" class="glass-input" type="number" min="1" max="3650" placeholder="TTL 天数（可选，如 30）" />
         </div>
-        <div class="btn-row"><button type="submit" class="glass-btn sm primary">保存并更新图谱</button></div>
+        <div class="btn-row"><button type="submit" class="glass-btn sm primary">保存结论并更新向量/图谱</button></div>
       </form>
     ` : "";
 
@@ -1257,7 +1503,7 @@ function renderEStage() {
               <span class="card-title">${esc(memoryPreview.key)}</span>
               <div class="btn-row">
                 ${memoryPreview.mdPath ? `<button type="button" class="glass-btn sm" data-action="open-memory-file" data-kind="${esc(memoryPreview.kind)}" data-key="${esc(memoryPreview.key)}">外部打开 ↗</button>` : ""}
-                <button type="button" class="glass-btn sm primary" data-action="close-memory-preview">返回列表</button>
+                <button type="button" class="glass-btn sm primary" data-action="close-memory-preview">返回视图</button>
               </div>
             </div>
             <div class="mono-line">${memoryPreview.uri ? esc(memoryPreview.uri) : `原始 ${fmtBytes(memoryPreview.rawBytes)} → gzip ${fmtBytes(memoryPreview.compressedBytes)}`}</div>
@@ -1267,16 +1513,18 @@ function renderEStage() {
     } else {
         let tabBody = "";
         if (memoryCategory === "graph") {
+            tabBody = renderGalaxyShellMarkup(cog, false);
+        } else if (memoryCategory === "rollups") {
             tabBody = `
-              <div class="muted-note">双时态知识图谱（Cognee + Graphiti）：当前活跃实体 <strong>${cog.entities}</strong> 个、有效边 <strong>${cog.activeEdges}</strong> 条、历史演进边 <strong>${cog.historicalEdges}</strong> 条、已替代记忆 <strong>${cog.supersededItems}</strong> 条。</div>
+              <div class="muted-note">Hindsight 原始会话 Rollup 暂存仓（定时采集落盘于此，不直写结论主库）：共 <strong>${cog.rollupsCount || 0}</strong> 条原始记录，其中待整理提炼 <strong>${cog.unconsolidatedRollups || 0}</strong> 条。</div>
               <div class="btn-row">
-                <button type="button" class="glass-btn sm primary" data-read-memory="graph:graph">查看完整图谱与演进链</button>
-                <button type="button" class="glass-btn sm" data-read-memory="items:">浏览原子记忆</button>
+                <button type="button" class="glass-btn sm primary" data-read-memory="rollups:rollups">查看原始 Rollup 清单</button>
+                <button type="button" class="glass-btn sm" data-read-memory="items:">浏览主库结论</button>
               </div>
             `;
         } else if (memoryCategory === "reflections") {
             tabBody = `
-              <div class="muted-note">Hindsight 反思洞察：基于长期事实、用户偏好与演进链自动生成证据化观察报告（当前 ${cog.reflectionsCount || 0} 条）。</div>
+              <div class="muted-note">Hindsight 反思洞察：基于结论层事实、偏好与演进链自动生成证据化观察报告（当前 ${cog.reflectionsCount || 0} 条）。</div>
               <div class="btn-row">
                 <button type="button" class="glass-btn sm primary" data-action="reflect-memory">✦ 立即执行反思</button>
                 <button type="button" class="glass-btn sm" data-read-memory="reflections:reflections">阅读反思报告</button>
@@ -1300,14 +1548,15 @@ function renderEStage() {
         rightPanelHtml = `
           <div class="card card-fill">
             <div class="card-head">
-              <span class="card-title">分层归档 · 图谱 · 反思浏览器</span>
+              <span class="card-title">3D 记忆星系 · 分层归档 · 反思浏览器</span>
               <span class="tag ok">压缩率 ${mem.compressionRatio ?? 0}%</span>
             </div>
             <div class="seg-bar" data-um-group="mem-cat">
+              <button type="button" class="seg-btn ${memoryCategory === "graph" ? "active" : ""}" data-mem-cat="graph">✦ 3D 星图</button>
+              <button type="button" class="seg-btn ${memoryCategory === "rollups" ? "active" : ""}" data-mem-cat="rollups">暂存(${cog.rollupsCount || 0})</button>
               <button type="button" class="seg-btn ${memoryCategory === "daily" ? "active" : ""}" data-mem-cat="daily">日(${c.daily})</button>
               <button type="button" class="seg-btn ${memoryCategory === "weekly" ? "active" : ""}" data-mem-cat="weekly">周(${c.weekly})</button>
               <button type="button" class="seg-btn ${memoryCategory === "monthly" ? "active" : ""}" data-mem-cat="monthly">月(${c.monthly})</button>
-              <button type="button" class="seg-btn ${memoryCategory === "graph" ? "active" : ""}" data-mem-cat="graph">图谱</button>
               <button type="button" class="seg-btn ${memoryCategory === "reflections" ? "active" : ""}" data-mem-cat="reflections">反思</button>
             </div>
             ${tabBody}
@@ -1315,15 +1564,25 @@ function renderEStage() {
         `;
     }
 
+    const fullscreenOverlay = galaxyFullscreen ? `
+      <div id="galaxyFullscreenModal" class="galaxy-fullscreen-backdrop">
+        <div class="card-head" style="margin-bottom:0">
+          <span class="card-title">✦ QLEX 3D 记忆星系全景（Engram Galaxy · 双时态与语义星图）</span>
+          <button type="button" class="glass-btn sm primary" data-action="galaxy-fullscreen">关闭全屏 ✕</button>
+        </div>
+        ${renderGalaxyShellMarkup(cog, true)}
+      </div>
+    ` : "";
+
     patchHtml(memoryStage, `
       <div class="stage-header">
         <div class="stage-title-group">
-          <h2 class="stage-title">记忆与图谱</h2>
-          <span class="stage-subtitle">v3.0 引擎 · RRF 三路混合召回 · Ebbinghaus 遗忘强化 · 4 层固化 · 双时态图谱</span>
+          <h2 class="stage-title">记忆与 3D 图谱</h2>
+          <span class="stage-subtitle">v3.5 Hindsight · 写入→整理→读取 · 结论优先 · 多语言向量 4 路 RRF · 3D 星系视图</span>
         </div>
         <div class="stage-actions">
           <button type="button" class="glass-btn sm" data-action="open-memory-dir">归档目录 ↗</button>
-          <button type="button" class="glass-btn sm" data-action="toggle-retain-form">+ 写入记忆</button>
+          <button type="button" class="glass-btn sm" data-action="toggle-retain-form">+ 写入结论</button>
           <button type="button" class="glass-btn sm primary" data-action="sync-memory-now">${mem.phase === "compressing" ? "同步中…" : "⟳ 同步并压缩"}</button>
         </div>
       </div>
@@ -1332,31 +1591,33 @@ function renderEStage() {
         <div class="col-stack">
           <div class="card">
             <div class="card-head">
-              <span class="card-title">认知记忆引擎 v${esc(cog.engineVersion || "3.0.0")}</span>
+              <span class="card-title">认知记忆引擎 v${esc(cog.engineVersion || "3.5.0")}</span>
               <span class="tag ${ms.installedCount === ms.totalCount ? "ok" : "warn"}">qlex-memory ${ms.installedCount}/${ms.totalCount}</span>
             </div>
             <div class="kpi-strip-3">
-              <div class="kpi-chip"><span>活跃记忆</span><strong>${fmtNum(cog.activeItems || 0)}</strong></div>
-              <div class="kpi-chip"><span>图谱实体/边</span><strong>${cog.entities || 0}/${cog.activeEdges || 0}</strong></div>
-              <div class="kpi-chip"><span>日/周/月</span><strong>${c.daily}/${c.weekly}/${c.monthly}</strong></div>
+              <div class="kpi-chip"><span>结论主库</span><strong>${fmtNum(cog.activeConclusions ?? cog.activeItems ?? 0)}</strong></div>
+              <div class="kpi-chip"><span>原始 Rollup</span><strong>${fmtNum(cog.rollupsCount || 0)}</strong></div>
+              <div class="kpi-chip"><span>多语言向量</span><strong>${fmtNum(cog.vectorIndexedCount || 0)}</strong></div>
             </div>
             <div class="proj-meta-badges" style="margin-top:2px">
               <span class="mini-pill" style="color:var(--accent)">热 ${temps.hot || 0}</span>
               <span class="mini-pill" style="color:var(--blue)">温 ${temps.warm || 0}</span>
-              <span class="mini-pill">冷 ${temps.cold || 0}</span>
-              <span class="mini-pill">休眠 ${temps.dormant || 0}</span>
-              <span class="mini-pill" style="color:var(--purple)">语义 ${tiers.semantic || 0} · 教训 ${tiers.procedural || 0}</span>
-              <span class="mini-pill" title="每 30 分钟自动增量归档 + 每日固定时间日结（本地时区）">日结 ${esc(state.memoryDailySettleTime || "关闭")} · 30m 周期</span>
+              <span class="mini-pill" style="color:var(--purple)">${esc(cog.embeddingModel || embCfg.model || "builtin")} (${cog.embeddingDimensions || 512}d)</span>
+              <span class="mini-pill">图谱 ${cog.entities || 0}/${cog.activeEdges || 0}</span>
+              <span class="mini-pill" title="定时采集仅落 Rollup 暂存仓，不直写结论主库">定时不写主库</span>
             </div>
             <div class="btn-row">
               <button type="button" class="glass-btn sm primary" data-action="install-memory-skill">✦ 部署 ${ms.totalCount || 9} 工具技能</button>
+              <button type="button" class="glass-btn sm" data-action="toggle-memory-embedding-config">⚡ 多语言向量</button>
               <button type="button" class="glass-btn sm" data-action="memory-profile">项目画像</button>
-              <button type="button" class="glass-btn sm" data-action="reflect-memory">执行反思</button>
               <button type="button" class="glass-btn sm" data-action="memory-auto-forget">清理与诊断</button>
+              ${(cog.legacyEpisodesInMain || 0) > 0 ? `<button type="button" class="glass-btn sm primary" data-action="migrate-memory-hindsight">迁移 ${cog.legacyEpisodesInMain} 条历史会话</button>` : ""}
               <button type="button" class="glass-btn sm" data-action="choose-memory-dir">更改目录</button>
             </div>
             <div class="mono-line">${esc(mem.archiveDir || state.memoryArchiveDir || "")}</div>
           </div>
+
+          ${embeddingConfigForm}
 
           ${centerConsolidationCard}
 
@@ -1364,25 +1625,28 @@ function renderEStage() {
 
           <div class="card card-fill">
             <div class="card-head">
-              <span class="card-title">RRF 混合分层检索</span>
+              <span class="card-title">Hindsight 4 路混合召回（结论优先）</span>
               <div class="seg-bar" data-um-group="mem-level">
                 ${["L0", "L1", "L2"].map(lv => `<button type="button" class="seg-btn ${memoryRecallLevel === lv ? "active" : ""}" data-mem-level="${lv}">${lv}</button>`).join("")}
               </div>
             </div>
-            <div class="btn-row" style="justify-content:space-between;gap:6px">
+            <div class="btn-row" style="justify-content:space-between;gap:5px;flex-wrap:wrap">
               <div class="seg-bar" data-um-group="mem-layer">
-                ${[["all", "全部"], ["memory", "记忆"], ["lesson", "教训"], ["observation", "洞察"]].map(([k, lbl]) => `<button type="button" class="seg-btn ${memoryRecallLayer === k ? "active" : ""}" data-mem-layer="${k}">${lbl}</button>`).join("")}
+                ${[["conclusion", "结论"], ["lesson", "教训"], ["observation", "洞察"], ["rollup", "原始"], ["all", "全部"]].map(([k, lbl]) => `<button type="button" class="seg-btn ${memoryRecallLayer === k ? "active" : ""}" data-mem-layer="${k}">${lbl}</button>`).join("")}
               </div>
-              <div class="seg-bar" data-um-group="mem-budget">
-                ${[[0, "全量"], [600, "600t"], [1200, "1200t"]].map(([b, lbl]) => `<button type="button" class="seg-btn ${memoryRecallBudget === b ? "active" : ""}" data-mem-budget="${b}">${lbl}</button>`).join("")}
+              <div class="seg-bar" data-um-group="mem-budget" title="返回 Token 上限">
+                ${[[1024, "1Kt"], [2048, "2Kt"], [4096, "4Kt"]].map(([b, lbl]) => `<button type="button" class="seg-btn ${memoryRecallBudget === b ? "active" : ""}" data-mem-budget="${b}">${lbl}</button>`).join("")}
+              </div>
+              <div class="seg-bar" data-um-group="mem-thresh" title="最低相关度门槛">
+                ${[[0.15, "宽.15"], [0.25, "标.25"], [0.38, "严.38"]].map(([th, lbl]) => `<button type="button" class="seg-btn ${memoryRecallMinScore === th ? "active" : ""}" data-mem-thresh="${th}">${lbl}</button>`).join("")}
               </div>
             </div>
             <form id="memoryRecallForm" class="search-bar-row">
-              <input id="memoryRecallInput" class="glass-input" type="search" value="${esc(memoryRecallQuery)}" placeholder="BM25 + 2-hop 图谱 + 衰减强化混合检索…" />
+              <input id="memoryRecallInput" class="glass-input" type="search" value="${esc(memoryRecallQuery)}" placeholder="BM25 + 多语言向量 + 2-hop 图谱 + 衰减 4 路召回…" />
               <button type="submit" class="glass-btn sm primary">检索</button>
             </form>
             ${memoryRecallResult ? `
-              <div class="muted-note">命中 ${memoryRecallResult.results.length}/${memoryRecallResult.totalMatched} 条（${memoryRecallResult.level} · ~${memoryRecallResult.tokens_used || 0} tok${memoryRecallResult.excluded_by_budget ? ` · 预算裁剪 ${memoryRecallResult.excluded_by_budget} 条` : ""}）</div>
+              <div class="muted-note">命中 ${memoryRecallResult.results.length}/${memoryRecallResult.totalMatched} 条 · 阈值 ≥${memoryRecallResult.min_score ?? memoryRecallMinScore}（过滤 ${memoryRecallResult.filtered_by_threshold || 0} · 去重 ${memoryRecallResult.pruned_duplicates || 0}）· ~${memoryRecallResult.tokens_used || 0}/${memoryRecallResult.token_budget || "∞"} tok</div>
               <div class="item-list scroll-fill">
                 ${memoryRecallResult.results.length ? memoryRecallResult.results.slice(0, 12).map(r => `
                   <div class="item-row clickable" data-browse-uri="${esc(r.uri)}">
@@ -1390,11 +1654,11 @@ function renderEStage() {
                       <div class="item-title">${esc(r.title)}</div>
                       <div class="item-sub">${esc(memoryRecallLevel === "L0" ? r.l0 : memoryRecallLevel === "L1" ? (r.l1 || r.l0) : (r.l2 || r.l1 || r.l0))}</div>
                     </div>
-                    <span class="tag ${r.temperature === "hot" ? "ok" : ""}" title="RRF ${r.score} · 留存 ${Math.round((r.retentionScore || 0) * 100)}%">${esc(r.temperature || r.bank)}</span>
+                    <span class="tag ${r.recordKind === "rollup" ? "warn" : (r.relevance >= 0.45 ? "ok" : "")}" title="相关度 ${r.relevance ?? r.score} · BM25 ${r.scores?.bm25 ?? 0} · 向量 ${r.scores?.semantic ?? "—"}">${r.recordKind === "rollup" ? "原始" : `rel ${r.relevance ?? r.score}`}</span>
                   </div>
-                `).join("") : `<div class="muted-note">未检索到相关记忆，试试其他关键词。</div>`}
+                `).join("") : `<div class="muted-note">未检索到高于相关度门槛 (${memoryRecallMinScore}) 的结论记忆；可降低门槛或切换「全部」查看原始 Rollup。</div>`}
               </div>
-            ` : `<div class="muted-note">支持中英文同义词扩展、2-hop 图谱联查与 Token 预算控制，点击结果可在右侧完整阅读 L2 正文。</div>`}
+            ` : `<div class="muted-note">默认只喂高密度结论层，自动过滤低相关噪音并限制返回 Token 上限；点击结果在右侧展开全文。</div>`}
           </div>
         </div>
 
@@ -1402,7 +1666,14 @@ function renderEStage() {
           ${rightPanelHtml}
         </div>
       </div>
+      ${fullscreenOverlay}
     `);
+
+    if ((memoryCategory === "graph" && !memoryPreview) || galaxyFullscreen) {
+        ensureGalaxyMounted();
+    } else {
+        destroyGalaxyInstance();
+    }
 }
 
 /* ---- X Stage: eXtensions & Workspace (Projects Sync + 6-Tool Skills Sync) ---- */
@@ -2272,6 +2543,7 @@ function render() {
     const currentStage = activeMap[activeSection] || overviewStage;
     for (const s of stages) setVisible(s, s === currentStage);
 
+    if (activeSection !== "memory") destroyGalaxyInstance();
     if (activeSection === "overview") renderQStage();
     else if (activeSection === "link") renderLStage();
     else if (activeSection === "memory") renderEStage();
@@ -2438,6 +2710,49 @@ document.addEventListener("click", (event) => {
         } else if (act === "toggle-memory-llm-config") {
             memoryLlmConfigOpen = !memoryLlmConfigOpen;
             renderEStage();
+        } else if (act === "toggle-memory-embedding-config") {
+            memoryEmbeddingConfigOpen = !memoryEmbeddingConfigOpen;
+            renderEStage();
+        } else if (act === "test-memory-embedding") {
+            const draft = collectMemoryEmbeddingFormValues();
+            void runAction(actionBtn, async () => {
+                const res = await window.qlex.testMemoryEmbedding(draft);
+                notify(`多语言向量连通成功：${res.model} (${res.dimensions}d · ${res.latencyMs}ms)`);
+                return state;
+            });
+        } else if (act === "reindex-memory-embeddings") {
+            const draft = document.querySelector("#memoryEmbeddingForm") ? collectMemoryEmbeddingFormValues() : undefined;
+            void runAction(actionBtn, async () => {
+                const res = await window.qlex.reindexMemoryEmbeddings({ embeddingConfig: draft, force: true, includeRollups: true });
+                const r = res?.result || {};
+                galaxyData = null;
+                notify(`历史向量重算完成：${r.model || "builtin"} (${r.dimensions || 512}d) · 共索引 ${r.indexedTotal || 0} 条${r.degraded ? " [内置兜底]" : ""}`);
+                return res?.state;
+            });
+        } else if (act === "clear-memory-embedding-key") {
+            void runAction(actionBtn, () => window.qlex.setMemoryEmbeddingConfig({ clearApiKey: true }), { success: "已清除向量模型 API Key" });
+        } else if (act === "migrate-memory-hindsight") {
+            void runAction(actionBtn, async () => {
+                const res = await window.qlex.migrateMemoryHindsight({ backup: true, dryRun: false });
+                const r = res?.result || {};
+                galaxyData = null;
+                notify(`Hindsight 迁移完成：迁出 ${r.migratedEpisodes || 0} 条原始会话至 rollups/，主库结论 ${r.afterActive || 0} 条，已自动备份`);
+                return res?.state;
+            });
+        } else if (act === "galaxy-reset") {
+            galaxySelectedNode = null;
+            galaxySelectedNeighbors = [];
+            galaxyOpts.depthMode = "all";
+            galaxyInstance?.setOptions({ depthMode: "all" });
+            galaxyInstance?.resetCamera();
+            updateGalaxyToolbarActiveState();
+            updateGalaxyInspectorDom();
+        } else if (act === "galaxy-refresh") {
+            void refreshGalaxyData({ force: true });
+        } else if (act === "galaxy-fullscreen") {
+            galaxyFullscreen = !galaxyFullscreen;
+            destroyGalaxyInstance();
+            renderEStage();
         } else if (act === "consolidate-memory-now") {
             void runAction(actionBtn, async () => {
                 const res = await window.qlex.consolidateMemoryNow({ force: true, triggerReason: "manual" });
@@ -2588,50 +2903,109 @@ document.addEventListener("click", (event) => {
         return;
     }
 
+    const galLayoutBtn = target.closest("[data-galaxy-layout]");
+    if (galLayoutBtn) {
+        galaxyOpts.layout = galLayoutBtn.dataset.galaxyLayout;
+        galaxyInstance?.setOptions({ layout: galaxyOpts.layout });
+        updateGalaxyToolbarActiveState();
+        return;
+    }
+
+    const galDepthBtn = target.closest("[data-galaxy-depth]");
+    if (galDepthBtn) {
+        galaxyOpts.depthMode = galDepthBtn.dataset.galaxyDepth;
+        galaxyInstance?.setOptions({ depthMode: galaxyOpts.depthMode });
+        updateGalaxyToolbarActiveState();
+        return;
+    }
+
+    const galToggleBtn = target.closest("[data-galaxy-toggle]");
+    if (galToggleBtn) {
+        const key = galToggleBtn.dataset.galaxyToggle;
+        galaxyOpts[key] = !galaxyOpts[key];
+        updateGalaxyToolbarActiveState();
+        if (key === "showRollups" || key === "showEntities" || key === "showSemanticEdges" || key === "showTemporalEdges") {
+            galaxyInstance?.setOptions({ [key]: galaxyOpts[key] });
+            if (key === "showRollups" && galaxyOpts.showRollups && (!galaxyData?.stats?.rollups)) {
+                void refreshGalaxyData({ force: true });
+            }
+        } else {
+            galaxyInstance?.setOptions({ [key]: galaxyOpts[key] });
+        }
+        return;
+    }
+
+    const galFocusBtn = target.closest("[data-galaxy-focus]");
+    if (galFocusBtn) {
+        galaxyInstance?.focusNode(galFocusBtn.dataset.galaxyFocus, { select: true, zoomDist: 210 });
+        return;
+    }
+
     const memCatBtn = target.closest("[data-mem-cat]");
-    if (memCatBtn) { memoryCategory = memCatBtn.dataset.memCat; memoryPreview = null; renderEStage(); return; }
+    if (memCatBtn) {
+        memoryCategory = memCatBtn.dataset.memCat;
+        memoryPreview = null;
+        if (memoryCategory !== "graph") destroyGalaxyInstance();
+        renderEStage();
+        return;
+    }
+
+    const runRecallRefresh = () => {
+        void window.qlex.memoryRecall({
+            query: memoryRecallQuery,
+            level: memoryRecallLevel,
+            targetLayer: memoryRecallLayer,
+            includeRollups: memoryRecallLayer === "rollup" || memoryRecallLayer === "all",
+            tokenBudget: memoryRecallBudget,
+            minScore: memoryRecallMinScore,
+            limit: 16,
+        }).then(res => {
+            memoryRecallResult = res;
+            renderEStage();
+        });
+    };
 
     const memLvBtn = target.closest("[data-mem-level]");
     if (memLvBtn) {
         memoryRecallLevel = memLvBtn.dataset.memLevel;
-        if (memoryRecallResult) {
-            void window.qlex.memoryRecall({ query: memoryRecallQuery, level: memoryRecallLevel, targetLayer: memoryRecallLayer, tokenBudget: memoryRecallBudget, limit: 10 }).then(res => {
-                memoryRecallResult = res;
-                renderEStage();
-            });
-        } else renderEStage();
+        if (memoryRecallResult) runRecallRefresh();
+        else renderEStage();
         return;
     }
 
     const memLayerBtn = target.closest("[data-mem-layer]");
     if (memLayerBtn) {
         memoryRecallLayer = memLayerBtn.dataset.memLayer;
-        if (memoryRecallResult) {
-            void window.qlex.memoryRecall({ query: memoryRecallQuery, level: memoryRecallLevel, targetLayer: memoryRecallLayer, tokenBudget: memoryRecallBudget, limit: 10 }).then(res => {
-                memoryRecallResult = res;
-                renderEStage();
-            });
-        } else renderEStage();
+        if (memoryRecallResult) runRecallRefresh();
+        else renderEStage();
         return;
     }
 
     const memBudgetBtn = target.closest("[data-mem-budget]");
     if (memBudgetBtn) {
-        memoryRecallBudget = Number(memBudgetBtn.dataset.memBudget) || 0;
-        if (memoryRecallResult) {
-            void window.qlex.memoryRecall({ query: memoryRecallQuery, level: memoryRecallLevel, targetLayer: memoryRecallLayer, tokenBudget: memoryRecallBudget, limit: 10 }).then(res => {
-                memoryRecallResult = res;
-                renderEStage();
-            });
-        } else renderEStage();
+        memoryRecallBudget = Number(memBudgetBtn.dataset.memBudget) || 2048;
+        if (memoryRecallResult) runRecallRefresh();
+        else renderEStage();
+        return;
+    }
+
+    const memThreshBtn = target.closest("[data-mem-thresh]");
+    if (memThreshBtn) {
+        memoryRecallMinScore = Number(memThreshBtn.dataset.memThresh);
+        if (memoryRecallResult) runRecallRefresh();
+        else renderEStage();
         return;
     }
 
     const browseUri = target.closest("[data-browse-uri]");
     if (browseUri) {
         const uri = browseUri.dataset.browseUri;
+        if (galaxyFullscreen) {
+            galaxyFullscreen = false;
+            destroyGalaxyInstance();
+        }
         void window.qlex.memoryBrowse({ uri, level: "L2" }).then(res => {
-            memoryPreview = { kind: "items", key: res.item?.title || uri, uri: res.uri, content: res.content };
+            memoryPreview = { kind: uri.startsWith("qlex://rollups/") ? "rollups" : "items", key: res.item?.title || uri, uri: res.uri, content: res.content };
             renderEStage();
         }).catch(() => notify("无法读取该记忆详情"));
         return;
@@ -2702,11 +3076,39 @@ function collectMemoryLlmFormValues() {
     };
 }
 
+function collectMemoryEmbeddingFormValues() {
+    const preset = document.querySelector("#embPresetSelect")?.value || "siliconflow";
+    const provider = document.querySelector("#embProviderSelect")?.value || "openai-compatible";
+    const baseUrl = document.querySelector("#embBaseUrlInput")?.value?.trim() || "";
+    const model = document.querySelector("#embModelInput")?.value?.trim() || "";
+    const rawKey = document.querySelector("#embApiKeyInput")?.value?.trim() || "";
+    return {
+        enabled: true,
+        preset,
+        provider,
+        baseUrl,
+        model,
+        apiKey: rawKey ? rawKey : "__KEEP__",
+    };
+}
+
 document.addEventListener("change", (event) => {
     const t = event.target;
     if (t.name === "mode") {
         const box = document.querySelector("#onboardingInviteBox");
         if (box) box.classList.toggle("hidden", t.value !== "endpoint");
+        return;
+    }
+    if (t.id === "embPresetSelect") {
+        const preset = state?.embeddingProviderPresets?.[t.value];
+        if (preset) {
+            const provSel = document.querySelector("#embProviderSelect");
+            const urlInp = document.querySelector("#embBaseUrlInput");
+            const modelInp = document.querySelector("#embModelInput");
+            if (provSel && preset.provider) provSel.value = preset.provider;
+            if (urlInp) urlInp.value = preset.baseUrl || "";
+            if (modelInp && preset.defaultModel) modelInp.value = preset.defaultModel;
+        }
         return;
     }
     if (t.id === "llmPresetSelect") {
@@ -2747,6 +3149,22 @@ document.addEventListener("input", (event) => {
     const t = event.target;
     if (t.id === "projectSearchInput") { projectQuery = t.value; renderXStage(); return; }
     if (t.id === "skillFilterInput") { skillFilterQuery = t.value; renderXStage(); return; }
+    if (t.id === "galaxySearchInput") {
+        galaxyOpts.searchQuery = t.value;
+        galaxyInstance?.setOptions({ searchQuery: t.value });
+        return;
+    }
+    if (t.id === "galaxyTimelineSlider") {
+        const dates = galaxyData?.timeline?.dates || [];
+        const idx = Math.max(0, Math.min(dates.length - 1, Number(t.value) || 0));
+        galaxyOpts.timelineIndex = idx;
+        const dStr = dates[idx];
+        const lbl = document.querySelector("#galaxyTimelineLabel");
+        if (lbl && dStr) lbl.textContent = dStr;
+        const cutoff = idx >= dates.length - 1 ? null : Date.parse(`${dStr}T23:59:59+08:00`);
+        galaxyInstance?.setOptions({ asOfTs: Number.isFinite(cutoff) ? cutoff : null });
+        return;
+    }
     if (t.id === "glassOpacityRange") {
         const lbl = document.querySelector("#opacityValueLabel");
         if (lbl) lbl.textContent = `${t.value}%`;
@@ -2766,10 +3184,29 @@ document.addEventListener("submit", (event) => {
     if (form.id === "memoryRecallForm") {
         event.preventDefault();
         memoryRecallQuery = document.querySelector("#memoryRecallInput")?.value || "";
-        void window.qlex.memoryRecall({ query: memoryRecallQuery, level: memoryRecallLevel, targetLayer: memoryRecallLayer, tokenBudget: memoryRecallBudget, limit: 10 }).then(res => {
+        void window.qlex.memoryRecall({
+            query: memoryRecallQuery,
+            level: memoryRecallLevel,
+            targetLayer: memoryRecallLayer,
+            includeRollups: memoryRecallLayer === "rollup" || memoryRecallLayer === "all",
+            tokenBudget: memoryRecallBudget,
+            minScore: memoryRecallMinScore,
+            limit: 16,
+        }).then(res => {
             memoryRecallResult = res;
             renderEStage();
         }).catch(() => notify("记忆检索失败"));
+        return;
+    }
+    if (form.id === "memoryEmbeddingForm") {
+        event.preventDefault();
+        const payload = collectMemoryEmbeddingFormValues();
+        void runAction(form.querySelector('button[type="submit"]'), async () => {
+            const next = await window.qlex.setMemoryEmbeddingConfig(payload);
+            memoryEmbeddingConfigOpen = false;
+            notify("多语言向量模型配置已保存（如需切换模型请点击重算历史向量）");
+            return next;
+        });
         return;
     }
     if (form.id === "memoryLlmForm") {
@@ -2829,9 +3266,12 @@ window.qlex.onStateChanged?.((next) => {
     const activeEl = document.activeElement;
     const editingControl = activeEl?.tagName === "SELECT" || activeEl?.tagName === "TEXTAREA" || activeEl?.tagName === "INPUT";
     const updaterTick = next?.updater && JSON.stringify(next.updater) !== JSON.stringify(state?.updater);
-    if ((!busy || updaterTick) && !editingProject && !editingControl && !memoryRetainOpen && !memoryLlmConfigOpen) {
+    const activeGalaxyLive = activeSection === "memory" && ((memoryCategory === "graph" && !memoryPreview) || galaxyFullscreen);
+    if ((!busy || updaterTick) && !editingProject && !editingControl && !memoryRetainOpen && !memoryLlmConfigOpen && !memoryEmbeddingConfigOpen && !activeGalaxyLive) {
         state = next;
         render();
+    } else if (activeGalaxyLive) {
+        state = next;
     }
 });
 

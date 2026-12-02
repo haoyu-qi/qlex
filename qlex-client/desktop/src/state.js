@@ -17,6 +17,10 @@ const {
     DEFAULT_MEMORY_LLM_CONFIG,
     normalizeMemoryLlmConfig,
 } = require("./memory-consolidator");
+const {
+    DEFAULT_MEMORY_EMBEDDING_CONFIG,
+    normalizeMemoryEmbeddingConfig,
+} = require("./memory-embeddings");
 
 const DEFAULT_APPEARANCE = Object.freeze({
     themePreset: "default",
@@ -212,6 +216,7 @@ const defaultState = () => ({
     memoryDailySettleTime: "21:00",
     lastDailySettleDate: "",
     centerMemoryLlm: { ...DEFAULT_MEMORY_LLM_CONFIG, timeSlots: [...DEFAULT_MEMORY_LLM_CONFIG.timeSlots] },
+    memoryEmbedding: { ...DEFAULT_MEMORY_EMBEDDING_CONFIG },
     projectSyncDir: defaultProjectsDir(),
     autoSaveSyncedProjects: true,
     updateChannel: "beta",
@@ -251,6 +256,7 @@ class LocalStore {
                     : "21:00",
                 lastDailySettleDate: typeof value.lastDailySettleDate === "string" ? value.lastDailySettleDate.trim().slice(0, 10) : "",
                 centerMemoryLlm: normalizeMemoryLlmConfig(value.centerMemoryLlm),
+                memoryEmbedding: normalizeMemoryEmbeddingConfig(value.memoryEmbedding),
                 projectSyncDir: typeof value.projectSyncDir === "string" && value.projectSyncDir.trim()
                     ? value.projectSyncDir.trim()
                     : defaultProjectsDir(),
@@ -655,6 +661,20 @@ class LocalStore {
     setCenterMemoryLlm(patch) {
         const next = normalizeMemoryLlmConfig(patch, this.state.centerMemoryLlm);
         return this.update({ centerMemoryLlm: next });
+    }
+    setMemoryEmbedding(patch) {
+        const next = normalizeMemoryEmbeddingConfig(patch, this.state.memoryEmbedding);
+        return this.update({ memoryEmbedding: next });
+    }
+    markMemoryEmbeddingReindexed({ model = "", at = Date.now() } = {}) {
+        const current = normalizeMemoryEmbeddingConfig(this.state.memoryEmbedding);
+        return this.update({
+            memoryEmbedding: {
+                ...current,
+                ...(model ? { lastIndexedModel: String(model).slice(0, 120) } : {}),
+                lastReindexedAt: Number.isFinite(Number(at)) ? Number(at) : Date.now(),
+            },
+        });
     }
     markCenterMemoryConsolidated({ slotKey = "", at = Date.now() } = {}) {
         const current = normalizeMemoryLlmConfig(this.state.centerMemoryLlm);

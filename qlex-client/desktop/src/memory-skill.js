@@ -16,16 +16,16 @@ const { SKILL_ROOTS } = require("./skill-sync");
 const { ENGINE_VERSION } = require("./memory-core");
 
 const MEMORY_SKILL_NAME = "qlex-memory";
-const MEMORY_SKILL_VERSION = "3.0.0";
+const MEMORY_SKILL_VERSION = "3.5.0";
 
 function buildSkillMarkdown() {
     return `---
 name: qlex-memory
 description: >
-  QLEX 统一长期记忆与时序知识图谱检索技能 (v3.0 · 融合 agentmemory 架构)。
-  具备 3 路混合 RRF 检索（Okapi BM25 + 2-hop 有界知识图谱 BFS + Ebbinghaus 艾宾浩斯遗忘衰减与访问强化）、
-  4 层记忆固化（working/episodic/semantic/procedural）、Token 预算精确裁剪与 expandIds 按需展开、
-  过程教训强化 (lesson)、TTL 过期与冲突自检 (auto-forget)、SessionStart 项目画像 (profile) 及 <private> 隐私过滤。
+  QLEX 统一长期记忆与时序知识图谱检索技能 (v3.5 · Hindsight 写入→整理→读取架构)。
+  具备 4 路混合 RRF 检索（Okapi BM25 + 多语言向量余弦 + 枢纽降权 2-hop 图谱 BFS + Ebbinghaus 遗忘衰减）、
+  最低相关度阈值过滤 (minScore / minScores)、默认 Token 上限与 expandIds 按需展开、
+  结论层与原始 Rollup 物理隔离（默认结论优先）、按项目主题打标、历史向量重算及 3D 星图导出。
   触发场景：当你需要回忆历史决策、用户偏好、项目上下文、排错经验、事实随时间的变化，或需要把重要结论沉淀为跨 Agent 持久记忆时调用。
 ---
 
@@ -33,24 +33,25 @@ description: >
 
 本技能由 **QLEX 桌面工作台**自动维护，直接读写本机统一记忆目录（默认 \`~/Documents/QLEX-Memory\`，支持通过环境变量 \`QLEX_MEMORY_DIR\` 覆盖）。
 
-## 核心工作流：SessionStart 画像 + Token 预算 RRF 召回 + 按需展开
+## 核心工作流（Hindsight：写入 → 整理 → 读取）
 
-1. **会话开始先拉取项目画像**（按 Token 预算一次注入热记忆、教训与核心实体）：
+1. **会话开始先拉取项目画像**（严格只从结论层注入偏好、教训与关键决策）：
    \`\`\`bash
-   node <skill_dir>/scripts/qlex_memory.mjs profile --project myproj --budget 900
+   node <skill_dir>/scripts/qlex_memory.mjs profile --project myproj --budget 1200
    \`\`\`
-2. **用 RRF 混合检索 + Token 预算扫描**（支持 \`--layer memory|observation|lesson|all\` 与 \`--budget 800\`）：
+2. **用 4 路混合 RRF + 结论层优先 + 阈值门槛召回**（默认 \`--layer conclusion --depth mid --budget 2048 --min-score 0.25\`）：
    \`\`\`bash
-   node <skill_dir>/scripts/qlex_memory.mjs recall "关键词或问题" --level L1 --layer memory --budget 800 --format narrative
+   node <skill_dir>/scripts/qlex_memory.mjs recall "关键词或问题" --level L1 --depth mid --min-score 0.25 --format narrative
    \`\`\`
+   - 如需下钻未整理原始会话 Rollup：追加 \`--include-rollups\` 或 \`--layer rollup\`。
 3. **如返回 \`content_truncated: true\` 或 \`excluded_results\`，按 ID 精准展开 L2 全文**：
    \`\`\`bash
-   node <skill_dir>/scripts/qlex_memory.mjs recall --expand mem_xxx,mem_yyy --json
+   node <skill_dir>/scripts/qlex_memory.mjs recall --expand mem_xxx,rollup_yyy --json
    \`\`\`
-4. **追踪事实随时间的演进（Graphiti 双时态知识图谱）**：
+4. **追踪事实演进与 3D 记忆图谱**：
    \`\`\`bash
    node <skill_dir>/scripts/qlex_memory.mjs graph --entity "项目或技术名" --history
-   node <skill_dir>/scripts/qlex_memory.mjs recall "架构决策" --as-of 2026-03-01 --level L1
+   node <skill_dir>/scripts/qlex_memory.mjs graph-3d --json
    \`\`\`
 
 ## 常用 CLI 命令
@@ -59,18 +60,20 @@ description: >
 
 | 操作 | 命令示例 | 说明 |
 | --- | --- | --- |
-| **混合检索 (Recall)** | \`node <skill_dir>/scripts/qlex_memory.mjs recall "查询词" --level L1 --layer memory --budget 800\` | Okapi BM25 + 2-hop 图谱 BFS + Ebbinghaus RRF 融合；支持 \`--expand\`, \`--format compact\\|narrative\\|full\`, \`--as-of\` |
-| **项目画像 (Profile)** | \`node <skill_dir>/scripts/qlex_memory.mjs profile --project myproj --budget 1200\` | 生成 SessionStart 精简上下文画像（用户偏好、高频教训、活跃决策与核心实体） |
-| **写入记忆 (Retain)** | \`node <skill_dir>/scripts/qlex_memory.mjs retain "内容" --title "标题" --bank opinion --ttl-days 30\` | 自动脱敏（含 \`<private>\` 标签）+ 冲突消解 + \`similarTo\` 相似提示 + TTL 过期 |
-| **过程教训 (Lesson)** | \`node <skill_dir>/scripts/qlex_memory.mjs lesson "解决方案" --trigger "触发问题" --project myproj\` | 保存或强化可复用排错教训（重复确认自动按边际递减提升置信度） |
-| **触发反思 (Reflect)** | \`node <skill_dir>/scripts/qlex_memory.mjs reflect\` | 基于经校验的活跃证据合成 \`observation\` 与 \`mental_model\`（\`evidenceVersion: 1\`） |
-| **过期与冲突清理 (Auto-Forget)** | \`node <skill_dir>/scripts/qlex_memory.mjs auto-forget [--dry-run]\` | 清理超期 TTL 记忆、归档长期休眠工作记忆并报告潜在冲突对 |
-| **健康诊断 (Diagnose)** | \`node <skill_dir>/scripts/qlex_memory.mjs diagnose\` | 输出健康分、热/温/冷/休眠分布、4 层固化统计与优化建议 |
-| **知识图谱 (Graph)** | \`node <skill_dir>/scripts/qlex_memory.mjs graph --entity "QLEX" --history\` | 查询实体关系及 \`validFrom → validTo\` 双时态演进历史 |
-| **虚拟目录 (Browse)** | \`node <skill_dir>/scripts/qlex_memory.mjs browse qlex://categories --level L0\` | 浏览 \`qlex://\` 分层虚拟文件系统 |
-| **同步并压缩 (Compress)** | \`node <skill_dir>/scripts/qlex_memory.mjs compress [--desktop] [--settle]\` | 离线压缩归档；追加 \`--desktop\` 直接触发运行中的 QLEX 桌面端执行全量采集、同步与压缩（无需屏幕录制权限） |
+| **混合检索 (Recall)** | \`node <skill_dir>/scripts/qlex_memory.mjs recall "查询词" --level L1 --depth mid --min-score 0.25\` | 4 路混合 RRF（BM25 + 多语言向量 + 2-hop 图谱 + 遗忘衰减），默认只查结论层、设最低相关度门槛与 Token 上限 |
+| **项目画像 (Profile)** | \`node <skill_dir>/scripts/qlex_memory.mjs profile --project myproj --budget 1200\` | 生成 SessionStart 精简结论画像（不混入原始会话日志） |
+| **写入记忆 (Retain)** | \`node <skill_dir>/scripts/qlex_memory.mjs retain "内容" --title "标题" --project QLEX --tags 记忆系统\` | 自动脱敏 + 冲突消解 + **按项目主题打标**（自动剥离日期/工具/会话噪声标签） |
+| **过程教训 (Lesson)** | \`node <skill_dir>/scripts/qlex_memory.mjs lesson "解决方案" --trigger "触发问题" --project myproj\` | 保存或强化可复用排错教训（重复确认自动提升置信度） |
+| **重算多语言向量** | \`node <skill_dir>/scripts/qlex_memory.mjs reindex-embeddings [--force]\` | 按当前配置的多语言向量模型（如 BGE-M3 / 通义 / Ollama / 内置兜底）重算全部历史记忆向量 |
+| **Hindsight 迁移** | \`node <skill_dir>/scripts/qlex_memory.mjs migrate-hindsight [--dry-run]\` | 自动备份后将历史原始 \`episode\` 迁入 \`rollups/\` 并按项目主题重写标签 |
+| **触发反思 (Reflect)** | \`node <skill_dir>/scripts/qlex_memory.mjs reflect\` | 基于经校验的结论证据合成 \`observation\` 与 \`mental_model\` |
+| **过期与冲突清理** | \`node <skill_dir>/scripts/qlex_memory.mjs auto-forget [--dry-run]\` | 清理超期 TTL、空壳噪声并报告潜在冲突对 |
+| **健康诊断 (Diagnose)** | \`node <skill_dir>/scripts/qlex_memory.mjs diagnose\` | 输出健康分、结论/Rollup 分层统计、向量覆盖与优化建议 |
+| **知识图谱 (Graph / 3D)** | \`node <skill_dir>/scripts/qlex_memory.mjs graph --entity "QLEX" --history\` | 查询双时态演进边，或用 \`graph-3d --json\` 导出三维星系图数据 |
+| **虚拟目录 (Browse)** | \`node <skill_dir>/scripts/qlex_memory.mjs browse qlex://rollups --level L0\` | 浏览 \`qlex://\`（支持 \`categories\` / \`items\` / \`rollups\` / \`graph\` / \`reflections\`） |
+| **同步并压缩 (Compress)** | \`node <skill_dir>/scripts/qlex_memory.mjs compress [--desktop] [--settle]\` | 定时采集仅落原始 \`rollups/\` 与周期归档，不直写结论主库 |
 | **遗忘条目 (Forget)** | \`node <skill_dir>/scripts/qlex_memory.mjs forget <mem_id> --reason "已过时"\` | 软失效指定记忆条目并同步标记关联图谱边 |
-| **查看状态 (Status)** | \`node <skill_dir>/scripts/qlex_memory.mjs status\` | 查看引擎版本、热/温/冷/休眠记忆统计、图谱与压缩率 |
+| **查看状态 (Status)** | \`node <skill_dir>/scripts/qlex_memory.mjs status\` | 查看引擎版本、结论层/Rollup 仓、向量模型、图谱与压缩率 |
 
 > **安全约束**：引擎会自动剥离 \`<private>...</private>\` 隐私块以及 \`sk-*\`、\`ghp_*\`、\`Bearer\`、\`password\` 等敏感凭证；请勿主动写入明文密钥。
 `;
@@ -113,14 +116,14 @@ function parseArgs(argv) {
 }
 
 function printMarkdownRecall(res) {
-    console.log(\`# QLEX Recall · "\${res.query || "*"}" (\${res.level}\${res.asOf ? \`, asOf \${res.asOf}\` : ""})\`);
-    console.log(\`- 命中：\${res.results.length} / \${res.totalMatched}\`);
+    console.log(\`# QLEX Recall · "\${res.query || "*"}" (\${res.level} · \${res.targetLayer}\${res.asOf ? \`, asOf \${res.asOf}\` : ""})\`);
+    console.log(\`- 命中：\${res.results.length} / \${res.totalMatched} · 门槛 >= \${res.min_score ?? 0}（过滤 \${res.filtered_by_threshold || 0} · 去重 \${res.pruned_duplicates || 0}）· Token \${res.tokens_used || 0}\${res.token_budget ? \`/\${res.token_budget}\` : ""}\`);
     if (!res.results.length) {
-        console.log("\\n_未检索到匹配记忆。_");
+        console.log("\\n_未检索到高于相关度门槛的匹配记忆。_");
     } else {
         console.log("");
         for (const r of res.results) {
-            const meta = [r.bank, r.scope, r.project || null, r.originDevice || null, \`score \${r.score}\`, r.status !== "active" ? r.status : null].filter(Boolean).join(" · ");
+            const meta = [r.recordKind || "conclusion", r.bank, r.project || null, \`rel \${r.relevance ?? r.score}\`, r.status !== "active" ? r.status : null].filter(Boolean).join(" · ");
             console.log(\`- \\\`\${r.uri}\\\` **[\${meta}]** \${r.l0}\`);
             if (res.level === "L1" && r.l1 && r.l1 !== r.l0) {
                 console.log(\`  \${r.l1.replace(/\\n/g, "\\n  ")}\`);
@@ -142,14 +145,17 @@ function printHelp() {
     console.log(\`QLEX Memory CLI (v${MEMORY_SKILL_VERSION})
 
 Usage:
-  qlex_memory.mjs recall "<query>" [--level L0|L1|L2] [--layer all|memory|observation|lesson] [--format full|compact|narrative] [--budget N] [--expand id1,id2] [--bank ...] [--scope ...] [--project <name>] [--as-of YYYY-MM-DD] [--limit N] [--history] [--json]
+  qlex_memory.mjs recall "<query>" [--level L0|L1|L2] [--depth low|mid|high] [--layer conclusion|memory|observation|lesson|rollup|all] [--include-rollups] [--min-score 0.25] [--min-semantic 0.5] [--format full|compact|narrative] [--budget N] [--unlimited] [--expand id1,id2] [--bank ...] [--scope ...] [--project <name>] [--tag <tag>] [--as-of YYYY-MM-DD] [--limit N] [--history] [--json]
   qlex_memory.mjs retain "<content>" [--title "..."] [--bank ...] [--tier working|episodic|semantic|procedural] [--scope ...] [--project ...] [--category ...] [--tags a,b] [--fact-key ...] [--ttl-days N] [--supersede] [--json]
   qlex_memory.mjs lesson "<solution>" [--trigger "..."] [--title "..."] [--project <name>] [--tags a,b] [--json]
   qlex_memory.mjs profile [--project <name>] [--budget 1200] [--json]
+  qlex_memory.mjs reindex-embeddings [--force] [--no-rollups] [--json]
+  qlex_memory.mjs migrate-hindsight [--dry-run] [--no-backup] [--json]
   qlex_memory.mjs auto-forget [--dry-run] [--json]
   qlex_memory.mjs diagnose [--json]
   qlex_memory.mjs reflect [--project <name>] [--json]
   qlex_memory.mjs graph [--entity <name>] [--history] [--as-of YYYY-MM-DD] [--limit N] [--json]
+  qlex_memory.mjs graph-3d [--include-rollups] [--as-of YYYY-MM-DD] [--json]
   qlex_memory.mjs browse [qlex://uri] [--level L0|L1|L2] [--json]
   qlex_memory.mjs timeline [--kind daily|weekly|monthly] [--limit N] [--json]
   qlex_memory.mjs compress [--desktop] [--settle] [--json]
@@ -177,7 +183,9 @@ async function main() {
         if (asJson) return console.log(JSON.stringify(st, null, 2));
         console.log(\`# QLEX Memory Status (Engine v\${st.engineVersion})\`);
         console.log(\`- 目录：\${st.archiveDir}\`);
-        console.log(\`- 活跃记忆：\${st.cognitive.activeItems} 条（历史演进替代：\${st.cognitive.supersededItems} 条）\`);
+        console.log(\`- 主库结论：\${st.cognitive.activeConclusions ?? st.cognitive.activeItems} 条（活跃总计 \${st.cognitive.activeItems} · 演进替代 \${st.cognitive.supersededItems}）\`);
+        console.log(\`- 原始 Rollup 暂存：\${st.cognitive.rollupsCount ?? 0} 条（待整理 \${st.cognitive.unconsolidatedRollups ?? 0} 条）\`);
+        console.log(\`- 多语言向量：\${st.cognitive.embeddingModel || "builtin"}（\${st.cognitive.embeddingDimensions || 256}d · 已索引 \${st.cognitive.vectorIndexedCount ?? 0} 条）\`);
         console.log(\`- 认知分区：world=\${st.cognitive.banks.world} experience=\${st.cognitive.banks.experience} opinion=\${st.cognitive.banks.opinion} observation=\${st.cognitive.banks.observation} mental_model=\${st.cognitive.banks.mental_model}\`);
         console.log(\`- 知识图谱：\${st.cognitive.entities} 实体 · \${st.cognitive.activeEdges} 活跃边 · \${st.cognitive.historicalEdges} 历史边\`);
         console.log(\`- 周期归档：每日 \${st.counts.daily} · 每周 \${st.counts.weekly} · 每月 \${st.counts.monthly}（压缩率 \${st.compressionRatio}%）\`);
@@ -186,21 +194,31 @@ async function main() {
 
     if (cmd === "recall" || cmd === "search") {
         const query = positionals.slice(1).join(" ");
-        const res = engine.recall(query, {
+        const minScores = {};
+        if (flags["min-semantic"] !== undefined) minScores.semantic = Number(flags["min-semantic"]);
+        if (flags["min-keyword"] !== undefined) minScores.keyword = Number(flags["min-keyword"]);
+        if (flags["min-score"] !== undefined) minScores.final = Number(flags["min-score"]);
+        const res = await engine.recallAsync(query, {
             level: flags.level || "L1",
-            targetLayer: flags.layer || flags["target-layer"] || "all",
+            depth: flags.depth || flags["recall-depth"] || "mid",
+            targetLayer: flags.layer || flags["target-layer"] || (flags["include-rollups"] ? "all" : "conclusion"),
+            includeRollups: Boolean(flags["include-rollups"] || flags.includeRollups),
             format: flags.format || "full",
-            tokenBudget: flags.budget ? Number(flags.budget) : (flags["token-budget"] ? Number(flags["token-budget"]) : 0),
+            tokenBudget: flags.budget ? Number(flags.budget) : (flags["token-budget"] ? Number(flags["token-budget"]) : undefined),
+            unlimited: Boolean(flags.unlimited),
+            minScore: flags["min-score"] !== undefined ? Number(flags["min-score"]) : undefined,
+            ...(Object.keys(minScores).length ? { minScores } : {}),
             expandIds: flags.expand || flags["expand-ids"],
             bank: flags.bank,
             tier: flags.tier,
             scope: flags.scope,
             project: flags.project,
+            tag: flags.tag,
             agentId: flags.agent || flags["agent-id"],
             category: flags.category,
             asOf: flags["as-of"] || flags.asOf,
             includeSuperseded: Boolean(flags.history || flags["include-superseded"]),
-            limit: flags.limit ? Number(flags.limit) : 10,
+            limit: flags.limit ? Number(flags.limit) : undefined,
         });
         if (asJson) return console.log(JSON.stringify(res, null, 2));
         if (res.text) {
@@ -209,6 +227,39 @@ async function main() {
             return;
         }
         printMarkdownRecall(res);
+        return;
+    }
+
+    if (cmd === "reindex-embeddings" || cmd === "reindex") {
+        const res = await engine.reindexEmbeddings({
+            force: Boolean(flags.force),
+            includeRollups: !Boolean(flags["no-rollups"]),
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(\`向量重算完成：\${res.model} (\${res.dimensions}d) · 新算 \${res.computed} / 复用 \${res.skippedCached} / 总索引 \${res.indexedTotal}\${res.degraded ? " [内置多语言兜底]" : ""}\`);
+        return;
+    }
+
+    if (cmd === "migrate-hindsight" || cmd === "migrate") {
+        const res = engine.migrateToHindsightLayout({
+            dryRun: Boolean(flags["dry-run"] || flags.dryRun),
+            backup: !Boolean(flags["no-backup"]),
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(\`Hindsight 分层迁移 (\${res.dryRun ? "dry-run" : "applied"}): 活跃主库 \${res.beforeActive} → \${res.afterActive}（迁出 episode=\${res.migratedEpisodes}，清洗结论标签=\${res.retaggedConclusions}，归一化项目=\${res.projectsNormalized}，更新向量=\${res.vectorsUpdated}）\`);
+        if (res.backupDir) console.log(\`- 备份目录：\${res.backupDir}\`);
+        return;
+    }
+
+    if (cmd === "graph-3d" || cmd === "galaxy") {
+        const res = engine.exportGraph3D({
+            includeRollups: Boolean(flags["include-rollups"]),
+            includeHistory: flags["no-history"] ? false : true,
+            includeSemanticEdges: flags["no-semantic"] ? false : true,
+            asOf: flags["as-of"] || flags.asOf,
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(\`# QLEX 3D Memory Galaxy · \${res.stats.totalNodes} 节点 · \${res.stats.totalEdges} 边 · \${res.stats.clusters} 项目星团 · 语义边 \${res.stats.semanticEdges}\`);
         return;
     }
 
@@ -400,9 +451,11 @@ main().catch((err) => {
 
 function buildSkillFiles() {
     const coreSource = fs.readFileSync(path.join(__dirname, "memory-core.js"), "utf8");
+    const embeddingsSource = fs.readFileSync(path.join(__dirname, "memory-embeddings.js"), "utf8");
     const files = [
         { rel: "SKILL.md", content: buildSkillMarkdown(), executable: false },
         { rel: "scripts/memory-core.cjs", content: coreSource, executable: false },
+        { rel: "scripts/memory-embeddings.cjs", content: embeddingsSource, executable: false },
         { rel: "scripts/qlex_memory.mjs", content: buildCliScript(), executable: true },
     ];
     const hash = createHash("sha256")
@@ -413,7 +466,7 @@ function buildSkillFiles() {
 
 function computeDirHash(skillDir) {
     try {
-        const rels = ["SKILL.md", "scripts/memory-core.cjs", "scripts/qlex_memory.mjs"];
+        const rels = ["SKILL.md", "scripts/memory-core.cjs", "scripts/memory-embeddings.cjs", "scripts/qlex_memory.mjs"];
         const tuples = rels.map(rel => {
             const full = path.join(skillDir, ...rel.split("/"));
             const stat = fs.lstatSync(full);

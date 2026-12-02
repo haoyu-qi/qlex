@@ -271,11 +271,11 @@ try {
     const prof = engine.profile({ project: "qlex-client", tokenBudget: 900 });
     assert.ok(prof.text.includes("qlex-client") && prof.tokens_used <= 920);
     const diag = engine.diagnose();
-    assert.equal(diag.engineVersion, "3.0.0");
+    assert.equal(diag.engineVersion, "3.5.0");
     assert.ok(diag.healthScore >= 40 && diag.cognitive.temperatures.hot >= 1);
 
     const cliDiag = JSON.parse(execFileSync(process.execPath, [cliPath, "diagnose", "--json"], { env, encoding: "utf8" }));
-    assert.equal(cliDiag.engineVersion, "3.0.0");
+    assert.equal(cliDiag.engineVersion, "3.5.0");
     const cliProf = JSON.parse(execFileSync(process.execPath, [cliPath, "profile", "--project", "qlex-client", "--budget", "900", "--json"], { env, encoding: "utf8" }));
     assert.ok(cliProf.counts.lessons >= 1);
 
@@ -509,7 +509,8 @@ try {
     assert.ok(codexParsed.topics.some(t => t.text.includes("灾备方案探讨")), "Codex collector must extract response_item user messages");
     assert.ok(!codexParsed.topics.some(t => t.text.includes("AGENTS.md")), "Codex collector must ignore AGENTS.md wrapper");
 
-    // ---- 11. Regression: Structured Session-Episode Archiving (项目主题 / 问题 / 过程 / 产出 + SUPERSEDE evolution) ----
+    // ---- 11. Hindsight Five Upgrades Regression ----
+    // (a) Scheduled collection NEVER writes raw session episodes into main conclusion store — stages to rollups/raw-episodes.json.gz
     const epHome = path.join(tmpHome, "ep-home");
     let mockEpisodes = [
         {
@@ -535,33 +536,104 @@ try {
         getSessionEpisodes: () => mockEpisodes,
     });
     const epRun1 = epEngine.compressSync();
-    assert.ok(epRun1.ingestedItems >= 1, "Structured session episode must be archived into cognitive memory");
-    const epRecall1 = epEngine.recall("华智AI 2.0 立项文档 飞书白板", { level: "L2", limit: 5 });
-    assert.ok(epRecall1.results.some(r => r.l2.includes("### 问题与目标") && r.l2.includes("### 执行过程与涉及产物") && r.l2.includes("### 最终产出与结论")), "Archived session episode must contain structured 问题/过程/产出 sections");
+    assert.equal(epRun1.cognitive.activeConclusions, 0, "Scheduled compressSync must NOT write raw episodes into main conclusion store");
+    assert.ok(epRun1.stagedRollups >= 1 && epRun1.cognitive.rollupsCount >= 1, "Scheduled compressSync must stage raw episodes into rollups/");
 
-    // Evolve the same session with a new milestone -> must SUPERSEDE cleanly via factKey (no duplicate bloat!)
+    // Default conclusion-only recall does NOT return unstaged raw rollups
+    const defaultRecallNoRollup = epEngine.recall("华智AI 2.0 立项文档 飞书白板", { level: "L2", limit: 5 });
+    assert.equal(defaultRecallNoRollup.results.length, 0, "Default recall (conclusion-only) must exclude raw rollups");
+
+    // Explicit includeRollups drill-down DOES find the staged raw rollup
+    const rollupDrilldown = epEngine.recall("华智AI 2.0 立项文档 飞书白板", { level: "L2", includeRollups: true, limit: 5 });
+    assert.ok(rollupDrilldown.results.some(r => r.recordKind === "rollup" && r.l2.includes("### 最终产出与结论")), "Explicit includeRollups recall must return raw rollup");
+
+    // (b) Consolidation distills raw rollup -> conclusion in main store, then default recall surfaces the conclusion!
+    const consRes1 = await epEngine.consolidateCenterMemory({ force: true });
+    assert.ok(!consRes1.skipped && consRes1.stats.distilledCount >= 1, "Consolidation must distill substantive raw rollup into conclusion layer");
+    const conclusionRecall1 = epEngine.recall("华智AI 2.0 立项文档 飞书白板", { level: "L1", limit: 5 });
+    assert.ok(conclusionRecall1.results.some(r => r.recordKind === "conclusion"), "Default recall must surface distilled conclusion after consolidation");
+
+    // Evolving the same session updates staging rollup & next consolidation supersedes conclusion cleanly
     mockEpisodes = [{
         ...mockEpisodes[0],
         lastActive: Date.now(),
         turns: 30,
         outputs: ["已完成 4 份文档排期去专业缩写优化（M1-M4 改为第一至四阶段），全部通过终审校验。"],
     }];
-    const epRun2 = epEngine.compressSync();
+    epEngine.compressSync();
+    await epEngine.consolidateCenterMemory({ force: true });
     const epDiag = epEngine.diagnose();
-    assert.ok(epDiag.cognitive.supersededItems >= 1, "Evolving the same session episode must trigger SUPERSEDE rather than creating duplicates");
-    assert.equal(epDiag.noiseCount, 0, "Structured session episodes must never be flagged as noise");
+    assert.ok(epDiag.cognitive.supersededItems >= 1, "Evolving session distilled conclusion must SUPERSEDE cleanly via factKey");
+    assert.equal(epDiag.noiseCount, 0);
 
-    console.log("ALL QLEX v3.0 COGNITIVE MEMORY & AGENT SKILL TESTS PASSED!", JSON.stringify({
+    // (c) Minimum relevance threshold drops off-topic noise cleanly + default token budget cap enforced
+    const offTopic = engine.recall("火星烤冷面量子番茄香蕉火箭发射", { level: "L1" });
+    assert.equal(offTopic.results.length, 0, "Completely off-topic query must return 0 results under minScore floor");
+    assert.ok(offTopic.token_budget > 0 && offTopic.token_budget <= 4096, "Default recall must enforce a positive token_budget ceiling");
+
+    // (d) Conclusion priority over raw rollups when includeRollups=true
+    const mixedRecall = epEngine.recall("华智AI 2.0 终审校验", { includeRollups: true, level: "L1", limit: 5 });
+    assert.ok(mixedRecall.results.length >= 1 && mixedRecall.results[0].recordKind === "conclusion", "Conclusions must outrank raw rollups when both layers are queried");
+
+    // (e) Project/Topic Tagging — NEVER outputs date/tool/session tags
+    const taggedItem = engine.retain({
+        title: "QLEX 多语言向量架构升级",
+        content: "决定为 QLEX 记忆系统接入 BGE-M3 多语言向量检索与 3D 星系图谱可视化。",
+        project: "QLEX",
+        tags: ["codex", "2026-12-02", "episode", "hermes-2", "自定义主题"],
+    });
+    assert.ok(taggedItem.item.tags.includes("project:QLEX"), "Tags must include normalized project tag");
+    assert.ok(taggedItem.item.tags.includes("记忆系统"), "Tags must include inferred domain topic tag");
+    assert.ok(taggedItem.item.tags.includes("自定义主题"), "Valid user semantic tags must be preserved");
+    assert.ok(!taggedItem.item.tags.some(t => /^2026-/.test(t) || ["codex", "episode", "hermes-2"].includes(t)), "Date/tool/session noise tags must be stripped");
+
+    // (f) Multilingual cross-lingual vector recall + historical vector reindex
+    const reindexRes = await engine.reindexEmbeddings({ force: true });
+    assert.ok(reindexRes.ok && reindexRes.indexedTotal >= 4 && reindexRes.dimensions === 512, "Builtin multilingual vector reindex must index all active items");
+    const crossLingual = await engine.recallAsync("multilingual embedding vector 3d galaxy", { level: "L1", minScore: 0.25 });
+    assert.ok(crossLingual.results.some(r => r.id === taggedItem.item.id), "English query must recall Chinese memory via multilingual semantic vector stream");
+    const strictSem = engine.recall("火星烤冷面", { minScores: { semantic: 0.50 } });
+    assert.equal(strictSem.results.length, 0, "Strict per-stage minScores.semantic floor must reject low-similarity noise");
+
+    // (g) Hindsight layout migration (legacy episode -> rollups + tag cleanup + backup)
+    const migHome = path.join(tmpHome, "mig-home");
+    const migEngine = createCognitiveMemoryEngine({
+        home: migHome,
+        getArchiveDir: () => path.join(migHome, "QLEX-Memory"),
+    });
+    migEngine.retain({
+        title: "QLEX 架构结论",
+        content: "QLEX 采用结论层与原始 rollup 隔离架构，召回优先返回高密度结论。",
+        project: "QLEX",
+        bank: "world",
+    });
+    migEngine.retain({
+        title: "[Codex] 原始会话碎片",
+        content: "这是一条模拟历史版本的原始会话 episode 记录，应当被迁移出结论主库。",
+        originChannel: "episode",
+        memoryType: "episode",
+        project: "bot-3",
+    });
+    const migRes = migEngine.migrateToHindsightLayout({ backup: true, dryRun: false });
+    assert.equal(migRes.migratedEpisodes, 1, "Migration must move legacy active episode out of main store");
+    assert.equal(migRes.afterActive, 1, "Only conclusion memory should remain active in main store");
+    assert.ok(migRes.backupDir && fs.existsSync(path.join(migRes.backupDir, "store.json.gz")), "Migration must create backup before mutating store");
+
+    // (h) 3D Memory Galaxy graph export
+    const g3d = engine.exportGraph3D({ includeRollups: true, includeSemanticEdges: true });
+    assert.ok(g3d.nodes.length >= 4 && g3d.edges.length >= 2, "exportGraph3D must emit nodes and edges");
+    assert.ok(g3d.nodes.some(n => n.kind === "project"), "exportGraph3D must include project cluster hub nodes");
+    const cliGraph3d = JSON.parse(execFileSync(process.execPath, [cliPath, "graph-3d", "--json"], { env, encoding: "utf8" }));
+    assert.ok(cliGraph3d.stats.totalNodes >= 4, "CLI graph-3d must return valid 3D galaxy payload");
+
+    console.log("ALL QLEX v3.5 HINDSIGHT COGNITIVE MEMORY & 3D GRAPH TESTS PASSED!", JSON.stringify({
         engineVersion: diag.engineVersion,
         activeItems: diag.cognitive.activeItems,
         supersededItems: diag.cognitive.supersededItems,
-        temperatures: diag.cognitive.temperatures,
-        tiers: diag.cognitive.tiers,
-        entities: diag.cognitive.entities,
-        activeEdges: diag.cognitive.activeEdges,
-        historicalEdges: diag.cognitive.historicalEdges,
-        dailyWeeklyMonthly: comp2.counts,
-        compressionRatio: comp2.compressionRatio,
+        embeddingModel: reindexRes.model,
+        vectorIndexed: reindexRes.indexedTotal,
+        graph3dNodes: g3d.stats.totalNodes,
+        graph3dEdges: g3d.stats.totalEdges,
         installedAgentDirs: installRes.status.installedCount,
     }));
 } finally {

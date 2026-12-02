@@ -20,6 +20,12 @@ const {
     evaluateConsolidationSchedule,
     testMemoryLlmConnection,
 } = require("./memory-consolidator");
+const {
+    EMBEDDING_PROVIDER_PRESETS,
+    publicMemoryEmbeddingConfig,
+    normalizeMemoryEmbeddingConfig,
+    testMemoryEmbeddingConnection,
+} = require("./memory-embeddings");
 const { installMemorySkill, getMemorySkillStatus } = require("./memory-skill");
 const { createTailscaleManager } = require("./tailscale");
 const { createUpdater } = require("./updater");
@@ -187,7 +193,7 @@ function broadcastState(state, { force = false } = {}) {
 }
 
 function desktopState(state = store.snapshot()) {
-    const { pairing: _privatePairing, centerMemoryLlm: rawMemoryLlm, ...local } = state;
+    const { pairing: _privatePairing, centerMemoryLlm: rawMemoryLlm, memoryEmbedding: rawMemoryEmbedding, ...local } = state;
     updateTray();
     const usageSnap = usage.snapshot();
     const discovered = usageSnap?.week?.projects || [];
@@ -201,6 +207,8 @@ function desktopState(state = store.snapshot()) {
         ...local,
         centerMemoryLlm: publicMemoryLlmConfig(rawMemoryLlm),
         llmProviderPresets: LLM_PROVIDER_PRESETS,
+        memoryEmbedding: publicMemoryEmbeddingConfig(rawMemoryEmbedding),
+        embeddingProviderPresets: EMBEDDING_PROVIDER_PRESETS,
         version: APP_VERSION,
         usage: usageSnap,
         projectAutoMatches,
@@ -1022,7 +1030,7 @@ function registerHandlers() {
             return broadcastState();
         },
         "qlex:read-memory-archive": (input) => memoryArchive.readEntry(input?.kind, input?.key),
-        "qlex:memory-recall": (input) => memoryArchive.recall(input?.query || "", input || {}),
+        "qlex:memory-recall": async (input) => memoryArchive.recallAsync(input?.query || "", input || {}),
         "qlex:memory-retain": (input) => {
             const result = memoryArchive.retain(input || {});
             return { result, state: broadcastState() };
@@ -1042,10 +1050,35 @@ function registerHandlers() {
         "qlex:memory-profile": (input) => memoryArchive.profile(input || {}),
         "qlex:memory-diagnose": () => memoryArchive.diagnose(),
         "qlex:memory-graph": (input) => memoryArchive.graphQuery(input || {}),
+        "qlex:memory-graph-3d": (input) => memoryArchive.exportGraph3D(input || {}),
         "qlex:memory-browse": (input) => memoryArchive.browse(input?.uri || "qlex://", input?.level || "L1"),
         "qlex:memory-forget": (input) => {
             const result = memoryArchive.forget(input?.id, input || {});
             return { result, state: broadcastState() };
+        },
+        "qlex:set-memory-embedding-config": (patch) => {
+            const next = store.setMemoryEmbedding(patch);
+            return broadcastState(next, { force: true });
+        },
+        "qlex:test-memory-embedding": async (override) => {
+            const merged = normalizeMemoryEmbeddingConfig(override || {}, store.snapshot().memoryEmbedding);
+            return testMemoryEmbeddingConnection(merged);
+        },
+        "qlex:reindex-memory-embeddings": async (opts) => {
+            const snap = store.snapshot();
+            const merged = normalizeMemoryEmbeddingConfig(opts?.embeddingConfig || {}, snap.memoryEmbedding);
+            const result = await memoryArchive.reindexEmbeddings({
+                embeddingConfig: merged,
+                force: Boolean(opts?.force),
+                includeRollups: opts?.includeRollups !== false,
+                allowFallback: opts?.allowFallback !== false,
+            });
+            store.markMemoryEmbeddingReindexed({ model: result.model, at: Date.now() });
+            return { result, state: broadcastState(undefined, { force: true }) };
+        },
+        "qlex:migrate-memory-hindsight": (opts) => {
+            const result = memoryArchive.migrateToHindsightLayout(opts || {});
+            return { result, state: broadcastState(undefined, { force: true }) };
         },
         "qlex:install-memory-skill": () => {
             const snap = store.snapshot();
@@ -1088,6 +1121,7 @@ function registerHandlers() {
             const snap = store.snapshot();
             const res = await memoryArchive.consolidateNow({
                 llmConfig: snap.centerMemoryLlm,
+                embeddingConfig: snap.memoryEmbedding,
                 triggerReason: opts?.triggerReason || "manual",
                 force: opts?.force !== false,
                 deviceName: (0, node_os_1.hostname)(),
@@ -1446,6 +1480,7 @@ else {
             getTopicsByDate: () => usage.getTopicsByDate(),
             getSessionEpisodes: () => usage.getSessionEpisodes(),
             getHermesMemories: () => usage.getHermesMemories(),
+            getEmbeddingConfig: () => store.snapshot().memoryEmbedding,
             getDeviceName: () => (0, node_os_1.hostname)(),
         });
         tailscale = createTailscaleManager({
@@ -1626,6 +1661,7 @@ else {
                         await memoryArchive.compressNow().catch(console.warn);
                         const out = await memoryArchive.consolidateNow({
                             llmConfig: snap.centerMemoryLlm,
+                            embeddingConfig: snap.memoryEmbedding,
                             triggerReason: evalRes.reason,
                             force: false,
                             deviceName: (0, node_os_1.hostname)(),

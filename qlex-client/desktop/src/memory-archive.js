@@ -12,8 +12,8 @@ function readJsonSafe(filePath, fallback) {
     }
 }
 
-function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getDeviceName = () => hostname(), home = homedir() }) {
-    const engine = createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getDeviceName, home });
+function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getEmbeddingConfig, getDeviceName = () => hostname(), home = homedir() }) {
+    const engine = createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnapshot, getTopicsByDate, getSessionEpisodes, getHermesMemories, getEmbeddingConfig, getDeviceName, home });
     let state = {
         phase: "idle",
         archiveDir: getArchiveDir(),
@@ -25,8 +25,15 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         cacheMisses: 0,
         counts: { daily: 0, weekly: 0, monthly: 0 },
         cognitive: {
-            engineVersion: "3.0.0",
+            engineVersion: "3.5.0",
             activeItems: 0,
+            activeConclusions: 0,
+            legacyEpisodesInMain: 0,
+            rollupsCount: 0,
+            unconsolidatedRollups: 0,
+            vectorIndexedCount: 0,
+            embeddingModel: "qlex-multilingual-hash-v1",
+            embeddingDimensions: 256,
             supersededItems: 0,
             deletedItems: 0,
             totalItems: 0,
@@ -135,6 +142,26 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         return engine.recall(query, opts);
     }
 
+    async function recallAsync(query, opts) {
+        return engine.recallAsync(query, opts);
+    }
+
+    async function reindexEmbeddings(opts) {
+        const res = await engine.reindexEmbeddings(opts);
+        loadExistingIndex();
+        return res;
+    }
+
+    function migrateToHindsightLayout(opts) {
+        const res = engine.migrateToHindsightLayout(opts);
+        loadExistingIndex();
+        return res;
+    }
+
+    function exportGraph3D(opts) {
+        return engine.exportGraph3D(opts);
+    }
+
     function reflect(opts) {
         const res = engine.reflect(opts);
         loadExistingIndex();
@@ -184,7 +211,11 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         }
         if (kind === "items") {
             const res = engine.browse(key ? `qlex://items/${key}` : "qlex://items", "L2");
-            return { kind: "items", key: key || "全部原子记忆", mdPath: p.itemsMd, rawBytes: Buffer.byteLength(res.content), compressedBytes: fs.existsSync(p.itemsStore) ? fs.statSync(p.itemsStore).size : 0, content: res.content };
+            return { kind: "items", key: key || "全部结论记忆", mdPath: p.itemsMd, rawBytes: Buffer.byteLength(res.content), compressedBytes: fs.existsSync(p.itemsStore) ? fs.statSync(p.itemsStore).size : 0, content: res.content };
+        }
+        if (kind === "rollups") {
+            const content = fs.existsSync(p.rollupsMd) ? fs.readFileSync(p.rollupsMd, "utf8") : "(暂无原始会话 Rollup 暂存)";
+            return { kind: "rollups", key: "原始会话 Rollup 暂存仓", mdPath: p.rollupsMd, rawBytes: Buffer.byteLength(content), compressedBytes: fs.existsSync(p.rollupsStore) ? fs.statSync(p.rollupsStore).size : 0, content };
         }
         const list = state.items?.[kind] || [];
         const found = list.find(item => item.key === key);
@@ -221,6 +252,10 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         retain,
         saveLesson,
         recall,
+        recallAsync,
+        reindexEmbeddings,
+        migrateToHindsightLayout,
+        exportGraph3D,
         reflect,
         autoForget,
         profile,

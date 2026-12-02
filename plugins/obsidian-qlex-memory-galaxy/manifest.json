@@ -1,0 +1,9 @@
+{
+  "id": "qlex-memory-galaxy",
+  "name": "QLEX Memory Galaxy 3D",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "3D 星系与立体记忆图谱插件（参考 Galaxy View / 3D Graph / Cyberspace）：融合渲染 Obsidian 笔记双链与 QLEX Hindsight 记忆结论、双时态演进链与多语言语义引力边，支持全局/局部 1-2 跳聚焦、时光轴回放、漫游屏保与明暗主题自适应。",
+  "author": "QLEX",
+  "isDesktopOnly": true
+}

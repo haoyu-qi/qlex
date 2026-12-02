@@ -614,20 +614,36 @@ async function testMemoryLlmConnection(config) {
 
 function buildConsolidationPrompts(items, { devices = [], existingModels = [], batchIndex = 1, totalBatches = 1, compact = false } = {}) {
     const systemPrompt = [
-        "你是 QLEX 中心记忆中枢的权威记忆整理专家。",
-        "你的目标是将来自多台设备（中心点与各接入点）的零散记忆整理成【唯一一份全端共享、高信噪比、无重复、无冲突的权威记忆】。",
+        "你是 QLEX 中心记忆中枢的权威记忆整理专家（遵循 Hindsight 写入→整理→读取原则）。",
+        "你的目标是将来自多台设备（中心点与各接入点）的既有结论与原始会话暂存记录（recordKind='rollup'）蒸馏整理成【高信噪比、无重复、无冲突的浓缩结论层】。",
         "你必须严格输出单个合法 JSON 对象，不要包含任何额外解释或 Markdown 代码块包裹，字符串内禁止出现未转义的换行或双引号。",
         "",
         "整理原则：",
-        `1. 跨端合并去重 (merges，本批最多 ${compact ? 5 : 8} 组)：若多条记忆描述同一项目进展、同一问题排查、同一决策或重复会话碎片，合并为 1 条精炼权威记忆，并在 sourceIds 列出所有被合并的旧记忆 id（至少 2 个）。`,
-        "2. 冲突演进替代 (supersedes)：若较新记忆推翻/更新了旧记忆，把旧 id 放入 supersededId，新 id 放入 winnerId，并写明简短 reason（<=25字）。",
-        "3. 噪音淘汰 (prunes)：仅淘汰一次性闲聊、空壳提示、无长期复用价值的临时指令，放入 prunes（reason <=25字）。严禁删除 originChannel 为 hermes-memory 的子节点 Hermes/Orca 上下文记忆，也不得误删重要事实、偏好、项目产出与排错教训。",
-        `4. 高层次提炼 (syntheses，本批最多 ${compact ? 1 : 2} 条)：仅在确有跨记忆综合价值时输出全局项目现状/用户长期偏好总结（给出唯一 factKey，如 center:project:<slug>）。`,
-        "5. 输出保持精炼：l0 <= 120字，l1 <= 200字，l2 <= 320字；严格忠实输入事实，不得捏造。",
+        `1. 原始会话蒸馏 (distillations，本批最多 ${compact ? 6 : 10} 条)：针对输入中 recordKind='rollup' 的原始会话记录，只提炼具备跨会话复用价值的浓缩结论（架构决策、长期偏好、排错教训、关键项目里程碑），用 sourceRollupIds 关联原始 rollup ID；纯一次性闲聊/无复用价值的 rollup 不必提炼。`,
+        `2. 跨端合并去重 (merges，本批最多 ${compact ? 5 : 8} 组)：若多条主库结论描述同一项目进展、同一问题排查、同一决策或重复碎片，合并为 1 条精炼权威结论，并在 sourceIds 列出所有被合并的旧记忆 id（至少 2 个）。`,
+        "3. 冲突演进替代 (supersedes)：若较新记忆推翻/更新了旧记忆，把旧 id 放入 supersededId，新 id 放入 winnerId，并写明简短 reason（<=25字）。",
+        "4. 噪音淘汰 (prunes)：仅淘汰一次性闲聊、空壳提示、无长期复用价值的临时指令，放入 prunes（reason <=25字）。严禁删除 originChannel 为 hermes-memory 的子节点 Hermes/Orca 上下文记忆，也不得误删重要事实、偏好、项目产出与排错教训。",
+        `5. 高层次提炼 (syntheses，本批最多 ${compact ? 1 : 2} 条)：仅在确有跨记忆综合价值时输出全局项目现状/用户长期偏好心智模型（给出唯一 factKey，如 center:project:<slug>）。`,
+        "6. 标签规范（严格执行）：所有 tags 必须按【稳定项目名 + 业务/技术主题】打标（如 QLEX、记忆系统、音视频、跨端同步、排错教训），严禁输出日期（如 2026-12-01）、工具名（codex/hermes/antigravity）、episode 或单次会话 ID。",
+        "7. 输出保持精炼：l0 <= 120字，l1 <= 200字，l2 <= 320字；严格忠实输入事实，不得捏造。",
         "",
         "输出 JSON Schema：",
         "{",
         '  "summary": "本批整理的一句话总结（<=80字）",',
+        '  "distillations": [',
+        "    {",
+        '      "sourceRollupIds": ["rollup_xxx"],',
+        '      "title": "浓缩结论标题（<=50字）",',
+        '      "bank": "world|experience|opinion|observation",',
+        '      "project": "真实项目名或空字符串",',
+        '      "factKey": "可选稳定键",',
+        '      "l0": "一句话浓缩结论（<=120字）",',
+        '      "l1": "结构化关键要点（<=200字）",',
+        '      "l2": "精炼结论正文（<=320字）",',
+        '      "tags": ["项目名", "主题1"],',
+        '      "confidence": 0.88',
+        "    }",
+        "  ],",
         '  "merges": [',
         "    {",
         '      "sourceIds": ["mem_xxx", "mem_yyy"],',
@@ -638,7 +654,7 @@ function buildConsolidationPrompts(items, { devices = [], existingModels = [], b
         '      "l0": "一句话核心摘要（<=120字）",',
         '      "l1": "结构化要点（<=200字）",',
         '      "l2": "整合后的精炼权威记忆（<=320字）",',
-        '      "tags": ["标签1", "标签2"],',
+        '      "tags": ["项目名", "主题1"],',
         '      "confidence": 0.9',
         "    }",
         "  ],",
@@ -658,7 +674,7 @@ function buildConsolidationPrompts(items, { devices = [], existingModels = [], b
         '      "l1": "结构化要点（<=200字）",',
         '      "l2": "精炼综合内容（<=320字）",',
         '      "evidenceIds": ["mem_xxx"],',
-        '      "tags": ["consolidated"]',
+        '      "tags": ["项目名", "心智模型"]',
         "    }",
         "  ]",
         "}",
@@ -666,6 +682,7 @@ function buildConsolidationPrompts(items, { devices = [], existingModels = [], b
 
     const compactItems = items.map(it => ({
         id: it.id,
+        recordKind: it.recordKind || "conclusion",
         bank: it.bank,
         scope: it.scope,
         project: it.project || "",
@@ -762,6 +779,7 @@ async function runSingleBatch(config, batchItems, ctx) {
             return {
                 parsed: {
                     summary: [lp.summary, rp.summary].filter(Boolean).join("；"),
+                    distillations: [...(Array.isArray(lp.distillations) ? lp.distillations : []), ...(Array.isArray(rp.distillations) ? rp.distillations : [])],
                     merges: [...(Array.isArray(lp.merges) ? lp.merges : []), ...(Array.isArray(rp.merges) ? rp.merges : [])],
                     supersedes: [...(Array.isArray(lp.supersedes) ? lp.supersedes : []), ...(Array.isArray(rp.supersedes) ? rp.supersedes : [])],
                     prunes: [...(Array.isArray(lp.prunes) ? lp.prunes : []), ...(Array.isArray(rp.prunes) ? rp.prunes : [])],
@@ -783,7 +801,7 @@ async function runLlmConsolidationPlan(config, items, ctx = {}) {
     if (!Array.isArray(items) || !items.length) {
         return {
             skipped: true,
-            plan: { summary: "当前没有需要整理的新增记忆。", merges: [], supersedes: [], prunes: [], syntheses: [] },
+            plan: { summary: "当前没有需要整理的新增记忆。", distillations: [], merges: [], supersedes: [], prunes: [], syntheses: [] },
             usage: { inputTokens: 0, outputTokens: 0 },
             latencyMs: 0,
             model: config?.model || "",
@@ -793,6 +811,7 @@ async function runLlmConsolidationPlan(config, items, ctx = {}) {
     const batchSize = Math.max(10, Math.min(30, Number(ctx.batchSize) || 25));
     const batches = buildConsolidationBatches(items, batchSize);
     const summaries = [];
+    const distillations = [];
     const merges = [];
     const supersedes = [];
     const prunes = [];
@@ -812,6 +831,7 @@ async function runLlmConsolidationPlan(config, items, ctx = {}) {
         if (typeof raw.summary === "string" && raw.summary.trim()) {
             summaries.push(raw.summary.trim());
         }
+        if (Array.isArray(raw.distillations)) distillations.push(...raw.distillations);
         if (Array.isArray(raw.merges)) merges.push(...raw.merges);
         if (Array.isArray(raw.supersedes)) supersedes.push(...raw.supersedes);
         if (Array.isArray(raw.prunes)) prunes.push(...raw.prunes);
@@ -827,6 +847,7 @@ async function runLlmConsolidationPlan(config, items, ctx = {}) {
         batches: batches.length,
         plan: {
             summary: (summaries.join("；") || "大模型已完成跨端记忆整理。").slice(0, 400),
+            distillations,
             merges,
             supersedes,
             prunes,
