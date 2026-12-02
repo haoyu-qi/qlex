@@ -73,7 +73,7 @@
         if (typeof document === "undefined") return "dark";
         const html = document.documentElement;
         const body = document.body;
-        if (body?.classList?.contains("theme-light")) return "light";
+        if (body?.classList?.contains("theme-light") || body?.classList?.contains("light-theme")) return "light";
         if (body?.classList?.contains("theme-dark")) return "dark";
         const dt = html?.getAttribute("data-theme") || body?.getAttribute("data-theme") || "";
         if (dt === "porcelain" || dt === "light") return "light";
@@ -159,18 +159,18 @@
         const cam = {
             yaw: 0.55,
             pitch: 0.42,
-            dist: 520,
+            dist: 590,
             tx: 0,
             ty: 0,
             tz: 0,
             // Desired camera targets for smooth cubic damping
             dyaw: 0.55,
             dpitch: 0.42,
-            ddist: 520,
+            ddist: 590,
             dtx: 0,
             dty: 0,
             dtz: 0,
-            fov: 620,
+            fov: 580,
         };
 
         // Ambient deep-space background stars
@@ -217,12 +217,23 @@
 
         function resize() {
             const rect = container.getBoundingClientRect();
-            width = Math.max(260, Math.floor(rect.width || container.clientWidth || 640));
-            height = Math.max(220, Math.floor(rect.height || container.clientHeight || 420));
-            dpr = Math.min(2, (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1);
-            canvas.width = Math.floor(width * dpr);
-            canvas.height = Math.floor(height * dpr);
+            const nextW = Math.floor(rect.width || container.clientWidth || 0);
+            const nextH = Math.floor(rect.height || container.clientHeight || 0);
+            if (nextW < 40 || nextH < 40) return false;
+            const nextDpr = Math.min(2, (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1);
+            const targetBufW = Math.floor(nextW * nextDpr);
+            const targetBufH = Math.floor(nextH * nextDpr);
+            if (nextW === width && nextH === height && nextDpr === dpr && canvas.width === targetBufW && canvas.height === targetBufH) {
+                return false;
+            }
+            width = nextW;
+            height = nextH;
+            dpr = nextDpr;
+            canvas.width = targetBufW;
+            canvas.height = targetBufH;
             ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            cam.fov = clamp(Math.min(width, height) * 0.94, 460, 820);
+            return true;
         }
 
         function getGlowSprite(colorHex, isLight) {
@@ -536,7 +547,7 @@
             cam.dtx = 0;
             cam.dty = 0;
             cam.dtz = 0;
-            cam.ddist = 520;
+            cam.ddist = 590;
             if (config.layout === "planar2d") {
                 cam.dyaw = 0;
                 cam.dpitch = 0;
@@ -629,6 +640,12 @@
         function renderFrame(ts) {
             if (destroyed) return;
             animId = requestAnimationFrame(renderFrame);
+
+            const cw = container.clientWidth || 0;
+            const ch = container.clientHeight || 0;
+            if (cw >= 40 && ch >= 40 && (cw !== width || ch !== height)) {
+                resize();
+            }
 
             const isLight = currentTheme() === "light";
             const tSec = (ts || 0) * 0.001;
@@ -1031,6 +1048,7 @@
             ro.observe(container);
         }
         resize();
+        requestAnimationFrame(() => { if (!destroyed) resize(); });
         animId = requestAnimationFrame(renderFrame);
 
         return {
@@ -1048,6 +1066,23 @@
                 if (selectedId) computeNeighborhood(selectedId);
             },
             getOptions: () => ({ ...config }),
+            getCameraState: () => ({
+                yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist,
+                tx: cam.tx, ty: cam.ty, tz: cam.tz,
+                dyaw: cam.dyaw, dpitch: cam.dpitch, ddist: cam.ddist,
+                dtx: cam.dtx, dty: cam.dty, dtz: cam.dtz,
+                selectedId,
+            }),
+            setCameraState(st) {
+                if (!st || typeof st !== "object") return;
+                for (const k of ["yaw", "pitch", "dist", "tx", "ty", "tz", "dyaw", "dpitch", "ddist", "dtx", "dty", "dtz"]) {
+                    if (typeof st[k] === "number" && Number.isFinite(st[k])) cam[k] = st[k];
+                }
+                if (st.selectedId && nodeById.has(st.selectedId)) {
+                    selectedId = st.selectedId;
+                    computeNeighborhood(selectedId);
+                }
+            },
             focusNode,
             resetCamera,
             resize,

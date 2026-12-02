@@ -91,6 +91,18 @@ function digest(files) {
     return hasher.digest("hex");
 }
 
+const yieldEventLoop = () => new Promise(resolve => setImmediate(resolve));
+const inspectCache = new Map();
+const INSPECT_CACHE_MAX = 2400;
+
+function invalidateInspectCache(folder) {
+    if (!folder) {
+        inspectCache.clear();
+        return;
+    }
+    inspectCache.delete(folder);
+}
+
 function inspectDetailed(folder, { includeData = true } = {}) {
     let folderStat;
     try {
@@ -155,7 +167,7 @@ function inspectDetailed(folder, { includeData = true } = {}) {
                 }
                 if (stat.mtimeMs > latestMtime) latestMtime = stat.mtimeMs;
                 bytes += stat.size;
-                entriesMeta.push({ path: relative, fullPath: target, size: stat.size, executable: Boolean(stat.mode & 0o100) });
+                entriesMeta.push({ path: relative, fullPath: target, size: stat.size, mtimeMs: stat.mtimeMs, executable: Boolean(stat.mode & 0o100) });
             } else {
                 complete = false;
             }
@@ -164,13 +176,23 @@ function inspectDetailed(folder, { includeData = true } = {}) {
     }
 
     if (!scan(folder, "")) {
+        inspectCache.delete(folder);
         return { ok: false, ...(failReason || { errorCode: "unreadable", detail: "扫描失败" }) };
     }
     if (!entriesMeta.some(file => file.path === "SKILL.md")) {
+        inspectCache.delete(folder);
         return { ok: false, errorCode: "missing-skill-md", detail: "缺少必需的 SKILL.md 描述文件", bytes, fileCount: entriesMeta.length };
     }
 
     entriesMeta.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+    const statSig = `${complete ? 1 : 0}|${entriesMeta.length}|${bytes}|${entriesMeta.map(m => `${m.path}:${m.size}:${Math.trunc(m.mtimeMs)}:${m.executable ? 1 : 0}`).join("|")}`;
+    if (!includeData) {
+        const cached = inspectCache.get(folder);
+        if (cached && cached.statSig === statSig) {
+            return { ok: true, pkg: cached.pkg };
+        }
+    }
+
     const hasher = createHash("sha256");
     hasher.update("[");
     const files = includeData ? [] : null;
@@ -182,10 +204,12 @@ function inspectDetailed(folder, { includeData = true } = {}) {
         try {
             raw = fs.readFileSync(meta.fullPath);
         } catch (error) {
+            inspectCache.delete(folder);
             return { ok: false, errorCode: "unreadable", detail: `${meta.path}: ${error?.message || "读取失败"}`, bytes: actualBytes, fileCount: entriesMeta.length };
         }
         actualBytes += raw.length;
         if (actualBytes > sizeLimit) {
+            inspectCache.delete(folder);
             return { ok: false, errorCode: "size-limit", detail: `总体积超过 ${(sizeLimit / (1024 * 1024)).toFixed(0)} MB 上限`, bytes: actualBytes, fileCount: entriesMeta.length };
         }
         const b64 = raw.toString("base64");
@@ -198,18 +222,26 @@ function inspectDetailed(folder, { includeData = true } = {}) {
     hasher.update("]");
     const hash = hasher.digest("hex");
 
+    const fileList = entriesMeta.map(m => ({ path: m.path, fullPath: m.fullPath, executable: m.executable, size: m.size }));
+    const metaPkg = {
+        hash,
+        files: [],
+        fileList,
+        filesCount: entriesMeta.length,
+        complete,
+        mtimeMs: latestMtime,
+        bytes: actualBytes,
+        sourceFolder: folder,
+    };
+    if (inspectCache.size >= INSPECT_CACHE_MAX) {
+        const oldestKey = inspectCache.keys().next().value;
+        if (oldestKey !== undefined) inspectCache.delete(oldestKey);
+    }
+    inspectCache.set(folder, { statSig, pkg: metaPkg });
+
     return {
         ok: true,
-        pkg: {
-            hash,
-            files: files || [],
-            fileList: entriesMeta.map(m => ({ path: m.path, fullPath: m.fullPath, executable: m.executable, size: m.size })),
-            filesCount: entriesMeta.length,
-            complete,
-            mtimeMs: latestMtime,
-            bytes: actualBytes,
-            sourceFolder: folder,
-        },
+        pkg: includeData ? { ...metaPkg, files: files || [] } : metaPkg,
     };
 }
 
@@ -597,6 +629,28 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         return { ok: false, outcome, hash };
     }
 
+    let recordsDirty = false;
+    function flushRecords() {
+        if (!recordsDirty) return;
+        fs.mkdirSync(path.dirname(recordPath), { recursive: true, mode: 0o700 });
+        const next = Object.fromEntries(records);
+        const temporary = recordPath + "." + randomUUID() + ".tmp";
+        try {
+            fs.writeFileSync(temporary, JSON.stringify(next), { flag: "wx", mode: 0o600 });
+            fs.renameSync(temporary, recordPath);
+            recordsDirty = false;
+        } finally {
+            fs.rmSync(temporary, { force: true });
+        }
+    }
+
+    function setRecordMemory(key, hash) {
+        if (records.get(key) === hash) return false;
+        records.set(key, hash);
+        recordsDirty = true;
+        return true;
+    }
+
     function saveRecord(key, hash) {
         fs.mkdirSync(path.dirname(recordPath), { recursive: true, mode: 0o700 });
         const next = Object.fromEntries(records);
@@ -606,6 +660,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             fs.writeFileSync(temporary, JSON.stringify(next), { flag: "wx", mode: 0o600 });
             fs.renameSync(temporary, recordPath);
             records.set(key, hash);
+            recordsDirty = false;
         } finally {
             fs.rmSync(temporary, { force: true });
         }
@@ -668,8 +723,10 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             }
             try {
                 fs.renameSync(temporary, target);
+                invalidateInspectCache(target);
             } catch (error) {
                 if (backup) fs.renameSync(backup, target);
+                invalidateInspectCache(target);
                 throw error;
             }
             try {
@@ -677,6 +734,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             } catch (error) {
                 fs.rmSync(target, { recursive: true, force: true });
                 if (backup) fs.renameSync(backup, target);
+                invalidateInspectCache(target);
                 throw error;
             }
             if (backup) fs.rmSync(backup, { recursive: true, force: true });
@@ -686,156 +744,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         }
     }
 
-    function scanLocal(enabledNamespaces = Object.keys(roots), policyOverride) {
-        const policy = resolvePolicy(policyOverride);
-        const markers = readHermesOriginMarkers(home);
-        const selected = enabledNamespaces.filter(ns => Object.hasOwn(roots, ns));
-        const targetList = selected.length ? selected : Object.keys(roots);
-        const namespaces = {};
-        const bySkill = new Map();
-        const anomalies = [];
-
-        for (const ns of Object.keys(roots)) {
-            const root = rootAt(home, ns);
-            const exists = Boolean(root);
-            let count = 0;
-            if (root) {
-                for (const entry of subdirectories(root)) {
-                    const skillPath = path.join(root, entry.name);
-                    if (entry.name.startsWith(".qlex-skill-") || entry.name.startsWith(".qlex-backup-")) {
-                        if (targetList.includes(ns)) {
-                            anomalies.push({
-                                type: "stale-temp",
-                                severity: "warn",
-                                name: entry.name,
-                                ns,
-                                label: namespaceLabels[ns],
-                                path: skillPath,
-                                reason: "检测到上次同步中断残留的临时目录",
-                                suggestion: "可一键安全清理",
-                                fixable: true,
-                            });
-                        }
-                        continue;
-                    }
-                    if (entry.isSymbolicLink()) {
-                        let targetOk = false;
-                        try { targetOk = fs.statSync(skillPath).isDirectory(); } catch { targetOk = false; }
-                        if (!targetOk && targetList.includes(ns)) {
-                            anomalies.push({
-                                type: "broken-symlink",
-                                severity: "error",
-                                name: entry.name,
-                                ns,
-                                label: namespaceLabels[ns],
-                                path: skillPath,
-                                reason: "技能软链接目标已失效或被删除",
-                                suggestion: "清理无效软链接后重新同步",
-                                fixable: true,
-                            });
-                        }
-                        continue;
-                    }
-                    if (!entry.isDirectory()) continue;
-                    // Skip official Hermes category containers (apple/, creative/, devops/, etc.) — never false-positive as anomalies
-                    if (ns === "hermes" && markers.categoryDirs.has(entry.name)) {
-                        continue;
-                    }
-                    if (!idPattern.test(entry.name)) {
-                        if (!entry.name.startsWith(".") && targetList.includes(ns)) {
-                            anomalies.push({
-                                type: "invalid-name",
-                                severity: "warn",
-                                name: entry.name,
-                                ns,
-                                label: namespaceLabels[ns],
-                                path: skillPath,
-                                reason: "技能目录名包含非规范字符（仅允许字母/数字/._-）",
-                                suggestion: "打开目录重命名规范名称",
-                                fixable: false,
-                            });
-                        }
-                        continue;
-                    }
-                    if (!fs.existsSync(path.join(skillPath, "SKILL.md"))) {
-                        if (targetList.includes(ns)) {
-                            anomalies.push({
-                                type: "missing-skill-md",
-                                severity: "warn",
-                                name: entry.name,
-                                ns,
-                                label: namespaceLabels[ns],
-                                path: skillPath,
-                                reason: "目录缺少必需的 SKILL.md 描述文件",
-                                suggestion: "补全 SKILL.md 或移出非技能目录",
-                                fixable: false,
-                            });
-                        }
-                        continue;
-                    }
-                    const cls = classifySkill(entry.name, markers, policy);
-                    count++;
-                    if (targetList.includes(ns)) {
-                        let rec = bySkill.get(entry.name);
-                        if (!rec) {
-                            rec = { name: entry.name, namespaces: [], variants: [], mtimeMs: 0, ...cls };
-                            bySkill.set(entry.name, rec);
-                        }
-                        rec.namespaces.push(ns);
-                        const inspected = readDetailed(ns, entry.name, { includeData: false });
-                        const pkg = inspected.ok ? inspected.pkg : null;
-                        if (pkg) {
-                            if (pkg.mtimeMs > rec.mtimeMs) rec.mtimeMs = pkg.mtimeMs;
-                            if (!pkg.complete && !cls.excluded) {
-                                anomalies.push({
-                                    type: "incomplete-files",
-                                    severity: "warn",
-                                    name: entry.name,
-                                    ns,
-                                    label: namespaceLabels[ns],
-                                    path: skillPath,
-                                    reason: "包含非白名单后缀、敏感文件名或受限条目（已被安全跳过）",
-                                    suggestion: "点击「定位」检查非标准文件，或点击「排除」跳过同步",
-                                    fixable: false,
-                                });
-                            }
-                            rec.variants.push({
-                                ns,
-                                label: namespaceLabels[ns],
-                                hash: pkg.hash,
-                                shortHash: pkg.hash.slice(0, 8),
-                                mtimeMs: pkg.mtimeMs,
-                                filesCount: pkg.filesCount ?? pkg.files.length,
-                                bytes: pkg.bytes,
-                                complete: pkg.complete,
-                                path: skillPath,
-                            });
-                        } else if (!cls.excluded) {
-                            anomalies.push({
-                                type: "oversized-or-unreadable",
-                                severity: "error",
-                                name: entry.name,
-                                ns,
-                                label: namespaceLabels[ns],
-                                path: skillPath,
-                                reason: inspected.detail || `体积超过 ${(sizeLimit / (1024 * 1024)).toFixed(0)}MB / 超过 ${fileLimit} 文件上限，或无读取权限`,
-                                suggestion: "可精简超大产物目录，或点击「排除」仅在本机保留",
-                                fixable: false,
-                            });
-                        }
-                    }
-                }
-            }
-            namespaces[ns] = {
-                id: ns,
-                label: namespaceLabels[ns],
-                path: path.join(home, roots[ns]),
-                exists,
-                count,
-                enabled: targetList.includes(ns),
-            };
-        }
-
+    function finalizeScanState({ namespaces, bySkill, anomalies, markers, policy, targetList }) {
         // Include Hermes official category-nested bundled skills in read-only catalog visibility
         // so users can clearly inspect Hermes built-in skills vs user-installed skills.
         if (targetList.includes("hermes") && Array.isArray(markers.bundledNestedList)) {
@@ -849,7 +758,6 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                     mtimeMs: 0,
                     nestedCategory: nested.category,
                     ...cls,
-                    // Category-nested Hermes built-ins are always Hermes-only (never flat-synced to other tools)
                     autoExcluded: true,
                     excluded: true,
                     excludeReason: `Hermes 自带内置技能（分类：${nested.category}/）`,
@@ -953,7 +861,6 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         conflictDetails.sort((a, b) => a.name.localeCompare(b.name));
         anomalies.sort((a, b) => Number(b.fixable) - Number(a.fixable) || a.name.localeCompare(b.name));
 
-        // Merge preserved cross-device conflicts (filtering out any excluded or resolved skills)
         const localConflictNames = new Set(conflictDetails.map(c => c.name));
         const activeRemoteConflicts = (state.remoteConflictDetails || []).filter(rc => {
             if (classifySkill(rc.name, markers, policy).excluded) return false;
@@ -983,6 +890,196 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             policy,
         };
         return state;
+    }
+
+    function inspectScanEntry({ ns, root, entry, targetList, markers, policy, bySkill, anomalies }) {
+        const skillPath = path.join(root, entry.name);
+        if (entry.name.startsWith(".qlex-skill-") || entry.name.startsWith(".qlex-backup-")) {
+            if (targetList.includes(ns)) {
+                anomalies.push({
+                    type: "stale-temp",
+                    severity: "warn",
+                    name: entry.name,
+                    ns,
+                    label: namespaceLabels[ns],
+                    path: skillPath,
+                    reason: "检测到上次同步中断残留的临时目录",
+                    suggestion: "可一键安全清理",
+                    fixable: true,
+                });
+            }
+            return 0;
+        }
+        if (entry.isSymbolicLink()) {
+            let targetOk = false;
+            try { targetOk = fs.statSync(skillPath).isDirectory(); } catch { targetOk = false; }
+            if (!targetOk && targetList.includes(ns)) {
+                anomalies.push({
+                    type: "broken-symlink",
+                    severity: "error",
+                    name: entry.name,
+                    ns,
+                    label: namespaceLabels[ns],
+                    path: skillPath,
+                    reason: "技能软链接目标已失效或被删除",
+                    suggestion: "清理无效软链接后重新同步",
+                    fixable: true,
+                });
+            }
+            return 0;
+        }
+        if (!entry.isDirectory()) return 0;
+        if (ns === "hermes" && markers.categoryDirs.has(entry.name)) return 0;
+        if (!idPattern.test(entry.name)) {
+            if (!entry.name.startsWith(".") && targetList.includes(ns)) {
+                anomalies.push({
+                    type: "invalid-name",
+                    severity: "warn",
+                    name: entry.name,
+                    ns,
+                    label: namespaceLabels[ns],
+                    path: skillPath,
+                    reason: "技能目录名包含非规范字符（仅允许字母/数字/._-）",
+                    suggestion: "打开目录重命名规范名称",
+                    fixable: false,
+                });
+            }
+            return 0;
+        }
+        if (!fs.existsSync(path.join(skillPath, "SKILL.md"))) {
+            if (targetList.includes(ns)) {
+                anomalies.push({
+                    type: "missing-skill-md",
+                    severity: "warn",
+                    name: entry.name,
+                    ns,
+                    label: namespaceLabels[ns],
+                    path: skillPath,
+                    reason: "目录缺少必需的 SKILL.md 描述文件",
+                    suggestion: "补全 SKILL.md 或移出非技能目录",
+                    fixable: false,
+                });
+            }
+            return 0;
+        }
+        const cls = classifySkill(entry.name, markers, policy);
+        if (targetList.includes(ns)) {
+            let rec = bySkill.get(entry.name);
+            if (!rec) {
+                rec = { name: entry.name, namespaces: [], variants: [], mtimeMs: 0, ...cls };
+                bySkill.set(entry.name, rec);
+            }
+            rec.namespaces.push(ns);
+            const inspected = readDetailed(ns, entry.name, { includeData: false });
+            const pkg = inspected.ok ? inspected.pkg : null;
+            if (pkg) {
+                if (pkg.mtimeMs > rec.mtimeMs) rec.mtimeMs = pkg.mtimeMs;
+                if (!pkg.complete && !cls.excluded) {
+                    anomalies.push({
+                        type: "incomplete-files",
+                        severity: "warn",
+                        name: entry.name,
+                        ns,
+                        label: namespaceLabels[ns],
+                        path: skillPath,
+                        reason: "包含非白名单后缀、敏感文件名或受限条目（已被安全跳过）",
+                        suggestion: "点击「定位」检查非标准文件，或点击「排除」跳过同步",
+                        fixable: false,
+                    });
+                }
+                rec.variants.push({
+                    ns,
+                    label: namespaceLabels[ns],
+                    hash: pkg.hash,
+                    shortHash: pkg.hash.slice(0, 8),
+                    mtimeMs: pkg.mtimeMs,
+                    filesCount: pkg.filesCount ?? pkg.files.length,
+                    bytes: pkg.bytes,
+                    complete: pkg.complete,
+                    path: skillPath,
+                });
+            } else if (!cls.excluded) {
+                anomalies.push({
+                    type: "oversized-or-unreadable",
+                    severity: "error",
+                    name: entry.name,
+                    ns,
+                    label: namespaceLabels[ns],
+                    path: skillPath,
+                    reason: inspected.detail || `体积超过 ${(sizeLimit / (1024 * 1024)).toFixed(0)}MB / 超过 ${fileLimit} 文件上限，或无读取权限`,
+                    suggestion: "可精简超大产物目录，或点击「排除」仅在本机保留",
+                    fixable: false,
+                });
+            }
+        }
+        return 1;
+    }
+
+    function scanLocal(enabledNamespaces = Object.keys(roots), policyOverride) {
+        const policy = resolvePolicy(policyOverride);
+        const markers = readHermesOriginMarkers(home);
+        const selected = enabledNamespaces.filter(ns => Object.hasOwn(roots, ns));
+        const targetList = selected.length ? selected : Object.keys(roots);
+        const namespaces = {};
+        const bySkill = new Map();
+        const anomalies = [];
+
+        for (const ns of Object.keys(roots)) {
+            const root = rootAt(home, ns);
+            const exists = Boolean(root);
+            let count = 0;
+            if (root) {
+                for (const entry of subdirectories(root)) {
+                    count += inspectScanEntry({ ns, root, entry, targetList, markers, policy, bySkill, anomalies });
+                }
+            }
+            namespaces[ns] = {
+                id: ns,
+                label: namespaceLabels[ns],
+                path: path.join(home, roots[ns]),
+                exists,
+                count,
+                enabled: targetList.includes(ns),
+            };
+        }
+        return finalizeScanState({ namespaces, bySkill, anomalies, markers, policy, targetList });
+    }
+
+    async function scanLocalAsync(enabledNamespaces = Object.keys(roots), policyOverride) {
+        const policy = resolvePolicy(policyOverride);
+        const markers = readHermesOriginMarkers(home);
+        const selected = enabledNamespaces.filter(ns => Object.hasOwn(roots, ns));
+        const targetList = selected.length ? selected : Object.keys(roots);
+        const namespaces = {};
+        const bySkill = new Map();
+        const anomalies = [];
+
+        let sliceStart = Date.now();
+        for (const ns of Object.keys(roots)) {
+            const root = rootAt(home, ns);
+            const exists = Boolean(root);
+            let count = 0;
+            if (root) {
+                for (const entry of subdirectories(root)) {
+                    count += inspectScanEntry({ ns, root, entry, targetList, markers, policy, bySkill, anomalies });
+                    if (Date.now() - sliceStart >= 12) {
+                        await yieldEventLoop();
+                        sliceStart = Date.now();
+                    }
+                }
+            }
+            namespaces[ns] = {
+                id: ns,
+                label: namespaceLabels[ns],
+                path: path.join(home, roots[ns]),
+                exists,
+                count,
+                enabled: targetList.includes(ns),
+            };
+            await yieldEventLoop();
+            sliceStart = Date.now();
+        }
+        return finalizeScanState({ namespaces, bySkill, anomalies, markers, policy, targetList });
     }
 
     function repairAnomalies(enabledNamespaces = Object.keys(roots)) {
@@ -1022,6 +1119,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         state = { ...state, phase: "syncing" };
 
         const master = new Map();
+        const byNsAndName = new Map();
         for (const ns of selected) {
             const root = rootAt(home, ns);
             if (!root) continue;
@@ -1031,6 +1129,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                 if (classifySkill(entry.name, markers, policy).excluded) continue;
                 const pkg = read(ns, entry.name, { includeData: false });
                 if (!pkg) continue;
+                byNsAndName.set(`${ns}:${entry.name}`, pkg);
                 const prev = master.get(entry.name);
                 if (!prev || pkg.mtimeMs > prev.pkg.mtimeMs) {
                     master.set(entry.name, { sourceNs: ns, pkg });
@@ -1041,18 +1140,12 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         let installed = 0;
         let syncConflicts = 0;
         for (const [name, { sourceNs, pkg }] of master.entries()) {
-            const srcKey = `local:${sourceNs}:${name}`;
-            if (records.get(srcKey) !== pkg.hash) {
-                try { saveRecord(srcKey, pkg.hash); } catch { /* ignore */ }
-            }
+            setRecordMemory(`local:${sourceNs}:${name}`, pkg.hash);
             for (const targetNs of selected) {
                 if (targetNs === sourceNs) continue;
-                const current = read(targetNs, name, { includeData: false });
+                const current = byNsAndName.get(`${targetNs}:${name}`);
                 if (current?.hash === pkg.hash) {
-                    const tgtKey = `local:${targetNs}:${name}`;
-                    if (records.get(tgtKey) !== pkg.hash) {
-                        try { saveRecord(tgtKey, pkg.hash); } catch { /* ignore */ }
-                    }
+                    setRecordMemory(`local:${targetNs}:${name}`, pkg.hash);
                     continue;
                 }
                 const outcome = install({ namespace: targetNs, name, hash: pkg.hash }, pkg, "local");
@@ -1060,8 +1153,83 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                 else if (outcome === "conflict") syncConflicts++;
             }
         }
+        try { flushRecords(); } catch { /* ignore */ }
 
-        scanLocal(selected);
+        scanLocal(selected, policy);
+        const totalConflicts = Math.max(syncConflicts, state.conflictDetails.length);
+        state = {
+            ...state,
+            phase: totalConflicts > 0 ? "conflict" : "ready",
+            localSynced: installed,
+            conflicts: totalConflicts,
+            localTime: Date.now(),
+            time: Date.now(),
+        };
+        return state;
+    }
+
+    async function syncLocalAsync(enabledNamespaces = Object.keys(roots), policyOverride, { skipFinalScan = false } = {}) {
+        const policy = resolvePolicy(policyOverride);
+        const markers = readHermesOriginMarkers(home);
+        const selected = enabledNamespaces.filter(ns => Object.hasOwn(roots, ns));
+        if (selected.length < 2) {
+            if (!skipFinalScan) await scanLocalAsync(selected, policy);
+            state = { ...state, phase: "ready", localSynced: 0, localTime: Date.now() };
+            return state;
+        }
+        state = { ...state, phase: "syncing" };
+
+        const master = new Map();
+        const byNsAndName = new Map();
+        let sliceStart = Date.now();
+        for (const ns of selected) {
+            const root = rootAt(home, ns);
+            if (!root) continue;
+            for (const entry of subdirectories(root)) {
+                if (!entry.isDirectory() || !idPattern.test(entry.name)) continue;
+                if (ns === "hermes" && markers.categoryDirs.has(entry.name)) continue;
+                if (classifySkill(entry.name, markers, policy).excluded) continue;
+                const pkg = read(ns, entry.name, { includeData: false });
+                if (!pkg) continue;
+                byNsAndName.set(`${ns}:${entry.name}`, pkg);
+                const prev = master.get(entry.name);
+                if (!prev || pkg.mtimeMs > prev.pkg.mtimeMs) {
+                    master.set(entry.name, { sourceNs: ns, pkg });
+                }
+                if (Date.now() - sliceStart >= 12) {
+                    await yieldEventLoop();
+                    sliceStart = Date.now();
+                }
+            }
+            await yieldEventLoop();
+            sliceStart = Date.now();
+        }
+
+        let installed = 0;
+        let syncConflicts = 0;
+        for (const [name, { sourceNs, pkg }] of master.entries()) {
+            setRecordMemory(`local:${sourceNs}:${name}`, pkg.hash);
+            for (const targetNs of selected) {
+                if (targetNs === sourceNs) continue;
+                const current = byNsAndName.get(`${targetNs}:${name}`);
+                if (current?.hash === pkg.hash) {
+                    setRecordMemory(`local:${targetNs}:${name}`, pkg.hash);
+                    continue;
+                }
+                const outcome = install({ namespace: targetNs, name, hash: pkg.hash }, pkg, "local");
+                if (outcome === "installed") installed++;
+                else if (outcome === "conflict") syncConflicts++;
+                if (Date.now() - sliceStart >= 12) {
+                    await yieldEventLoop();
+                    sliceStart = Date.now();
+                }
+            }
+        }
+        try { flushRecords(); } catch { /* ignore */ }
+
+        if (!skipFinalScan) {
+            await scanLocalAsync(selected, policy);
+        }
         const totalConflicts = Math.max(syncConflicts, state.conflictDetails.length);
         state = {
             ...state,
@@ -1274,7 +1442,6 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             const markers = readHermesOriginMarkers(home);
             const selected = (enabledNamespaces || Object.keys(roots)).filter(ns => Object.hasOwn(roots, ns));
             const targets = selected.length ? selected : Object.keys(roots);
-            scanLocal(targets, policy);
             const { mode, endpoint, online } = pairing.view();
             if (mode !== "endpoint") {
                 if (state.remoteConflicts || state.remoteConflictDetails?.length) {
@@ -1283,19 +1450,23 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                         remoteConflicts: 0,
                         remoteConflictDetails: [],
                     };
-                    scanLocal(targets, policy);
                 }
+                await scanLocalAsync(targets, policy);
                 return state;
             }
-            if (endpoint?.status !== "connected" || !online) return state;
+            if (endpoint?.status !== "connected" || !online) {
+                await syncLocalAsync(targets, policy);
+                return state;
+            }
 
-            // Align local tool dirs first so Endpoint has clean canonical local versions
-            syncLocal(targets, policy);
+            // Align local tool dirs once (non-blocking) before comparing with Center
+            await syncLocalAsync(targets, policy, { skipFinalScan: true });
             state = { ...state, phase: "syncing" };
 
             const response = await pairing.requestSkills();
             if (!response || (!Array.isArray(response.canonical) && !Array.isArray(response.items))) {
                 state = { ...state, phase: "center-disabled" };
+                await scanLocalAsync(targets, policy);
                 return state;
             }
 
@@ -1429,7 +1600,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             }
 
             if (pulled > 0) {
-                syncLocal(targets, policy);
+                await syncLocalAsync(targets, policy, { skipFinalScan: true });
             }
 
             state = {
@@ -1442,7 +1613,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                 count: pulled + pushed,
                 time: Date.now(),
             };
-            scanLocal(targets, policy);
+            await scanLocalAsync(targets, policy);
             return state;
         })().catch(() => {
             state = { ...state, phase: "error" };
@@ -1452,8 +1623,10 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         return runPromise;
     }
 
-    // Initial passive scan
-    scanLocal();
+    // Initial passive scan (can be deferred on Electron boot for instant first paint)
+    if (!options?.deferInitialScan) {
+        scanLocal();
+    }
 
     return {
         catalog,
@@ -1462,7 +1635,9 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         receiveRemoteSkill,
         read,
         scanLocal,
+        scanLocalAsync,
         syncLocal,
+        syncLocalAsync,
         resolveConflict,
         resolveAllConflicts,
         resolveConflictWithPairing,

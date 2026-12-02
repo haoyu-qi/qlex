@@ -1719,6 +1719,21 @@ function buildWindowReport(parsedSessions, sinceDateKey) {
     };
 }
 
+const yieldCollectorLoop = () => new Promise(resolve => setImmediate(resolve));
+
+async function mapChunked(items, fn, budgetMs = 12) {
+    const out = [];
+    let sliceStart = Date.now();
+    for (let i = 0; i < items.length; i++) {
+        out.push(fn(items[i], i));
+        if (Date.now() - sliceStart >= budgetMs) {
+            await yieldCollectorLoop();
+            sliceStart = Date.now();
+        }
+    }
+    return out;
+}
+
 async function collectAllNative({ home = homedir(), env = process.env, cachePath = "", days = 90, customPaths = {} } = {}) {
     const cache = createFileCache(cachePath);
     const now = Date.now();
@@ -1729,7 +1744,8 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     // 1. Codex
     const codexDir = customPaths.codex || path.join(env.CODEX_HOME || path.join(home, ".codex"), "sessions");
     const codexFiles = walkFiles(codexDir, name => /^rollout-.*\.jsonl$/.test(name), { maxDepth: 4, maxFiles: 300, minMtimeMs });
-    const codexSessions = codexFiles.map(f => parseCodexFile(f, cache));
+    await yieldCollectorLoop();
+    const codexSessions = await mapChunked(codexFiles, f => parseCodexFile(f, cache));
     allSessions.push(...codexSessions);
     diagnostics.codex = {
         source: "codex", label: SOURCE_LABELS.codex,
@@ -1743,7 +1759,8 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     // 2. Claude Code
     const claudeDir = customPaths.claude || path.join(home, ".claude", "projects");
     const claudeFiles = walkFiles(claudeDir, name => name.endsWith(".jsonl"), { maxDepth: 4, maxFiles: 350, minMtimeMs });
-    const claudeSessions = claudeFiles.map(f => parseClaudeFile(f, cache));
+    await yieldCollectorLoop();
+    const claudeSessions = await mapChunked(claudeFiles, f => parseClaudeFile(f, cache));
     allSessions.push(...claudeSessions);
     diagnostics.claude = {
         source: "claude", label: SOURCE_LABELS.claude,
@@ -1765,7 +1782,8 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     for (const root of agRoots) {
         agFiles.push(...walkFiles(root, name => name === "transcript.jsonl", { maxDepth: 6, maxFiles: 250, minMtimeMs }));
     }
-    const agSessions = agFiles.map(f => parseAntigravityTranscript(f, cache, t3WorkspaceMap));
+    await yieldCollectorLoop();
+    const agSessions = await mapChunked(agFiles, f => parseAntigravityTranscript(f, cache, t3WorkspaceMap));
     allSessions.push(...agSessions);
     diagnostics.antigravity = {
         source: "antigravity", label: SOURCE_LABELS.antigravity,
@@ -1777,7 +1795,9 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     };
 
     // 4. Hermes (sessions + persistent MEMORY.md / USER.md / Orca Hermes memories)
+    await yieldCollectorLoop();
     const hermesRes = await collectHermesSessions(home, env, customPaths.hermes, minMtimeMs, cache);
+    await yieldCollectorLoop();
     const hermesMemories = collectHermesMemories(home, env, customPaths.hermes);
     allSessions.push(...hermesRes.sessions);
     const hermesPaths = [...new Set([...hermesRes.paths, ...hermesMemories.map(m => path.dirname(m.filePath))])];
@@ -1805,7 +1825,8 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     for (const root of dshRoots) {
         dshFiles.push(...walkFiles(root, name => /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/.test(name), { maxDepth: 4, maxFiles: 200, minMtimeMs }));
     }
-    const dshSessions = dshFiles.map(f => parseDshFile(f, cache));
+    await yieldCollectorLoop();
+    const dshSessions = await mapChunked(dshFiles, f => parseDshFile(f, cache));
     allSessions.push(...dshSessions);
     diagnostics.dsh = {
         source: "dsh", label: SOURCE_LABELS.dsh,
@@ -1817,6 +1838,7 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     };
 
     // 6. WorkBuddy
+    await yieldCollectorLoop();
     const wbRes = await collectWorkBuddySessions(home, env, customPaths.workbuddy, minMtimeMs, cache);
     allSessions.push(...wbRes.sessions);
     diagnostics.workbuddy = {
@@ -1840,7 +1862,8 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     for (const root of zcodeRoots) {
         zcodeFiles.push(...walkFiles(root, name => /\.(?:jsonl|json)$/i.test(name), { maxDepth: 4, maxFiles: 200, minMtimeMs }));
     }
-    const zcodeSessions = zcodeFiles.map(f => parseZCodeFile(f, cache));
+    await yieldCollectorLoop();
+    const zcodeSessions = await mapChunked(zcodeFiles, f => parseZCodeFile(f, cache));
     allSessions.push(...zcodeSessions);
     diagnostics.zcode = {
         source: "zcode", label: SOURCE_LABELS.zcode,

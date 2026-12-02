@@ -112,6 +112,7 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         if (running) return running;
         running = (async () => {
             state = { ...state, phase: "compressing", archiveDir: getArchiveDir(), error: null };
+            await new Promise(resolve => setImmediate(resolve));
             const nextIndex = engine.compressSync(opts);
             state = {
                 ...nextIndex,

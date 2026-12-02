@@ -26,6 +26,7 @@ const workspaceStage = document.querySelector("#workspaceStage");
 const statusStage = document.querySelector("#statusStage");
 const insightsStage = document.querySelector("#insightsStage");
 const settingsStage = document.querySelector("#settingsStage");
+const galaxyModalRoot = document.querySelector("#galaxyModalRoot");
 const noticeEl = document.querySelector("#notice");
 
 const SOURCE_NAMES = {
@@ -54,7 +55,7 @@ let state = null;
 let activeSection = "overview"; // "overview" | "link" | "memory" | "workspace" | "status" | "insights" | "settings"
 let insightsTab = "usage"; // "usage" | "limits" | "sessions" | "trends"
 let period = 7;
-let busy = false;
+const pendingLanes = new Set();
 let refreshing = false;
 let joining = false;
 let invitationAddress = "";
@@ -81,6 +82,10 @@ let galaxyHostEl = null;
 let galaxyData = null;
 let galaxyLoading = false;
 let galaxyFullscreen = false;
+let galaxyHudHidden = false;
+let galaxyWindowFullscreen = false;
+let galaxyExpandedWindow = false;
+let galaxySavedCamera = null;
 let galaxySelectedNode = null;
 let galaxySelectedNeighbors = [];
 const galaxyOpts = {
@@ -1127,21 +1132,61 @@ function renderLStage() {
 }
 
 /* ---- E Stage: Engram (Cognitive Memory Engine v3.5, 3D Galaxy, Recall, Reader) ---- */
-function destroyGalaxyInstance() {
+function getGalaxyRoot() {
+    return galaxyFullscreen ? galaxyModalRoot : memoryStage;
+}
+
+function destroyGalaxyInstance({ preserveCamera = false } = {}) {
     if (galaxyInstance) {
+        if (preserveCamera && typeof galaxyInstance.getCameraState === "function") {
+            try { galaxySavedCamera = galaxyInstance.getCameraState(); } catch { /* ignore */ }
+        }
         try { galaxyInstance.destroy(); } catch { /* ignore */ }
         galaxyInstance = null;
         galaxyHostEl = null;
     }
 }
 
-function updateGalaxyInspectorDom() {
-    const box = document.querySelector("#galaxyInspectorBox");
-    if (!box) return;
-    if (!galaxySelectedNode) {
-        box.innerHTML = `<div class="muted-note" style="margin:0">左键拖拽旋转 · 滚轮缩放 · 右键/Shift 拖拽平移 · 点击任意星体聚焦 1-hop / 2-hop 邻域</div>`;
+function exitGalaxyFullscreen({ rerender = false } = {}) {
+    if (!galaxyFullscreen && !galaxyExpandedWindow) {
+        if (galaxyModalRoot) {
+            setVisible(galaxyModalRoot, false);
+            galaxyModalRoot.setAttribute("aria-hidden", "true");
+            patchHtml(galaxyModalRoot, "");
+        }
         return;
     }
+    if (galaxyFullscreen) {
+        destroyGalaxyInstance({ preserveCamera: true });
+    }
+    galaxyFullscreen = false;
+    galaxyHudHidden = false;
+    if (galaxyModalRoot) {
+        setVisible(galaxyModalRoot, false);
+        galaxyModalRoot.setAttribute("aria-hidden", "true");
+        patchHtml(galaxyModalRoot, "");
+    }
+    if (galaxyExpandedWindow) {
+        galaxyExpandedWindow = false;
+        void window.qlex.setWindowFullscreen?.(false).catch(() => {});
+    }
+    if (rerender && activeSection === "memory") {
+        renderEStage();
+    }
+}
+
+function updateGalaxyInspectorDom() {
+    const root = getGalaxyRoot();
+    const box = root?.querySelector("#galaxyInspectorBox");
+    if (!box) return;
+    if (!galaxySelectedNode) {
+        box.classList.toggle("is-idle", galaxyFullscreen);
+        box.innerHTML = `<div class="muted-note" style="margin:0">${galaxyFullscreen
+            ? "拖拽旋转 · 滚轮缩放 · Shift/右键平移 · 点击星体聚焦 · 按 H 隐藏界面 · Esc 退出"
+            : "左键拖拽旋转 · 滚轮缩放 · 右键/Shift 拖拽平移 · 点击任意星体聚焦 1-hop / 2-hop 邻域"}</div>`;
+        return;
+    }
+    box.classList.remove("is-idle");
     const nd = galaxySelectedNode;
     const nbs = (galaxySelectedNeighbors || []).slice(0, 8);
     const canRead = nd.uri && (nd.uri.startsWith("qlex://items/") || nd.uri.startsWith("qlex://rollups/"));
@@ -1178,11 +1223,12 @@ async function refreshGalaxyData({ force = false } = {}) {
             galaxyInstance.setData(res);
             galaxyInstance.setOptions({ ...galaxyOpts, asOfTs: null });
         }
-        const statEl = document.querySelector("#galaxyStatsBadge");
+        const root = getGalaxyRoot();
+        const statEl = root?.querySelector("#galaxyStatsBadge");
         if (statEl && res?.stats) {
             statEl.textContent = `${res.stats.totalNodes} 星体 · ${res.stats.totalEdges} 轨道 · ${res.stats.semanticEdges} 语义边`;
         }
-        const tlWrap = document.querySelector("#galaxyTimelineWrap");
+        const tlWrap = root?.querySelector("#galaxyTimelineWrap");
         if (tlWrap && res?.timeline?.dates?.length > 1) {
             const dates = res.timeline.dates;
             tlWrap.innerHTML = `
@@ -1199,7 +1245,8 @@ async function refreshGalaxyData({ force = false } = {}) {
 }
 
 function ensureGalaxyMounted() {
-    const host = document.querySelector("#galaxyCanvasHost");
+    const root = getGalaxyRoot();
+    const host = root?.querySelector("#galaxyCanvasHost");
     if (!host || !window.QlexMemoryGalaxy3D) {
         destroyGalaxyInstance();
         return;
@@ -1210,9 +1257,10 @@ function ensureGalaxyMounted() {
             theme: state?.appearance?.themePreset === "porcelain" ? "light" : "auto",
         });
         galaxyInstance.resize();
+        updateGalaxyInspectorDom();
         return;
     }
-    destroyGalaxyInstance();
+    destroyGalaxyInstance({ preserveCamera: true });
     galaxyHostEl = host;
     galaxyInstance = window.QlexMemoryGalaxy3D.createMemoryGalaxy3D(host, {
         ...galaxyOpts,
@@ -1231,26 +1279,68 @@ function ensureGalaxyMounted() {
     });
     if (galaxyData) {
         galaxyInstance.setData(galaxyData);
+        if (galaxySavedCamera && typeof galaxyInstance.setCameraState === "function") {
+            galaxyInstance.setCameraState(galaxySavedCamera);
+            galaxySavedCamera = null;
+        }
         updateGalaxyInspectorDom();
     } else {
         void refreshGalaxyData();
     }
+    requestAnimationFrame(() => galaxyInstance?.resize());
 }
 
 function updateGalaxyToolbarActiveState() {
-    document.querySelectorAll("[data-galaxy-layout]").forEach(btn => {
+    const root = getGalaxyRoot() || document;
+    root.querySelectorAll("[data-galaxy-layout]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.galaxyLayout === galaxyOpts.layout);
     });
-    document.querySelectorAll("[data-galaxy-depth]").forEach(btn => {
+    root.querySelectorAll("[data-galaxy-depth]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.galaxyDepth === galaxyOpts.depthMode);
     });
-    document.querySelectorAll("[data-galaxy-toggle]").forEach(btn => {
+    root.querySelectorAll("[data-galaxy-toggle]").forEach(btn => {
         const k = btn.dataset.galaxyToggle;
         btn.classList.toggle("active", Boolean(galaxyOpts[k]));
     });
 }
 
-function renderGalaxyShellMarkup(cog, isFullscreen = false) {
+function renderGalaxyLegendMarkup() {
+    return `
+      <div class="galaxy-legend">
+        <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#a78bfa"></span>项目核</span>
+        <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#f472b6"></span>心智模型</span>
+        <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#38bdf8"></span>决策</span>
+        <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#fbbf24"></span>偏好</span>
+        <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#34d399"></span>教训</span>
+        <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#94a3b8"></span>实体</span>
+      </div>
+    `;
+}
+
+function renderGalaxyControlsMarkup(compact = false) {
+    return `
+      <div class="seg-bar">
+        <button type="button" class="seg-btn ${galaxyOpts.layout === "galaxy" ? "active" : ""}" data-galaxy-layout="galaxy">✦ 星系</button>
+        <button type="button" class="seg-btn ${galaxyOpts.layout === "force3d" ? "active" : ""}" data-galaxy-layout="force3d">${compact ? "◎ 力导" : "◎ 3D力导"}</button>
+        <button type="button" class="seg-btn ${galaxyOpts.layout === "planar2d" ? "active" : ""}" data-galaxy-layout="planar2d">⊞ 2D</button>
+      </div>
+      <div class="seg-bar">
+        <button type="button" class="seg-btn ${galaxyOpts.depthMode === "all" ? "active" : ""}" data-galaxy-depth="all">全局</button>
+        <button type="button" class="seg-btn ${galaxyOpts.depthMode === "1hop" ? "active" : ""}" data-galaxy-depth="1hop">1跳</button>
+        <button type="button" class="seg-btn ${galaxyOpts.depthMode === "2hop" ? "active" : ""}" data-galaxy-depth="2hop">2跳</button>
+      </div>
+      <button type="button" class="glass-btn sm ${galaxyOpts.showEntities ? "active" : ""}" data-galaxy-toggle="showEntities">实体</button>
+      <button type="button" class="glass-btn sm ${galaxyOpts.showSemanticEdges ? "active" : ""}" data-galaxy-toggle="showSemanticEdges">语义边</button>
+      <button type="button" class="glass-btn sm ${galaxyOpts.showTemporalEdges ? "active" : ""}" data-galaxy-toggle="showTemporalEdges">演进</button>
+      <button type="button" class="glass-btn sm ${galaxyOpts.showRollups ? "active" : ""}" data-galaxy-toggle="showRollups">${compact ? "星尘" : "原始星尘"}</button>
+      <button type="button" class="glass-btn sm ${galaxyOpts.roam ? "active" : ""}" data-galaxy-toggle="roam">${compact ? "漫游" : "漫游屏保"}</button>
+      <input id="galaxySearchInput" class="glass-input galaxy-search" type="search" value="${esc(galaxyOpts.searchQuery)}" placeholder="定位星体…" />
+      <button type="button" class="glass-btn sm" data-action="galaxy-reset" title="重置视角">⟲</button>
+      <button type="button" class="glass-btn sm" data-action="galaxy-refresh" title="刷新图谱数据">↻</button>
+    `;
+}
+
+function renderGalaxyShellMarkup(cog) {
     const st = galaxyData?.stats;
     const statLabel = st
         ? `${st.totalNodes} 星体 · ${st.totalEdges} 轨道 · ${st.semanticEdges} 语义边`
@@ -1260,39 +1350,15 @@ function renderGalaxyShellMarkup(cog, isFullscreen = false) {
     return `
       <div class="galaxy-shell">
         <div class="galaxy-toolbar">
-          <div class="seg-bar">
-            <button type="button" class="seg-btn ${galaxyOpts.layout === "galaxy" ? "active" : ""}" data-galaxy-layout="galaxy">✦ 星系</button>
-            <button type="button" class="seg-btn ${galaxyOpts.layout === "force3d" ? "active" : ""}" data-galaxy-layout="force3d">◎ 3D力导</button>
-            <button type="button" class="seg-btn ${galaxyOpts.layout === "planar2d" ? "active" : ""}" data-galaxy-layout="planar2d">⊞ 2D</button>
-          </div>
-          <div class="seg-bar">
-            <button type="button" class="seg-btn ${galaxyOpts.depthMode === "all" ? "active" : ""}" data-galaxy-depth="all">全局</button>
-            <button type="button" class="seg-btn ${galaxyOpts.depthMode === "1hop" ? "active" : ""}" data-galaxy-depth="1hop">1跳</button>
-            <button type="button" class="seg-btn ${galaxyOpts.depthMode === "2hop" ? "active" : ""}" data-galaxy-depth="2hop">2跳</button>
-          </div>
-          <button type="button" class="glass-btn sm ${galaxyOpts.showEntities ? "active" : ""}" data-galaxy-toggle="showEntities">实体</button>
-          <button type="button" class="glass-btn sm ${galaxyOpts.showSemanticEdges ? "active" : ""}" data-galaxy-toggle="showSemanticEdges">语义边</button>
-          <button type="button" class="glass-btn sm ${galaxyOpts.showTemporalEdges ? "active" : ""}" data-galaxy-toggle="showTemporalEdges">演进</button>
-          <button type="button" class="glass-btn sm ${galaxyOpts.showRollups ? "active" : ""}" data-galaxy-toggle="showRollups">原始星尘</button>
-          <button type="button" class="glass-btn sm ${galaxyOpts.roam ? "active" : ""}" data-galaxy-toggle="roam">漫游屏保</button>
-          <input id="galaxySearchInput" class="glass-input galaxy-search" type="search" value="${esc(galaxyOpts.searchQuery)}" placeholder="定位星体…" />
-          <button type="button" class="glass-btn sm" data-action="galaxy-reset" title="重置视角">⟲</button>
-          <button type="button" class="glass-btn sm" data-action="galaxy-refresh" title="刷新图谱数据">↻</button>
-          <button type="button" class="glass-btn sm" data-action="galaxy-fullscreen">${isFullscreen ? "退出全屏 ✕" : "全屏 ⤢"}</button>
-          ${!isFullscreen ? `<button type="button" class="glass-btn sm" data-read-memory="graph:graph">文本</button>` : ""}
+          ${renderGalaxyControlsMarkup()}
+          <button type="button" class="glass-btn sm primary" data-action="galaxy-fullscreen" title="进入全景沉浸模式">全屏 ⤢</button>
+          <button type="button" class="glass-btn sm" data-read-memory="graph:graph">文本</button>
         </div>
 
         <div class="galaxy-viewport-wrap">
           <div class="galaxy-hud-top">
-            <div class="galaxy-legend">
-              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#a78bfa"></span>项目核</span>
-              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#f472b6"></span>心智模型</span>
-              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#38bdf8"></span>决策</span>
-              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#fbbf24"></span>偏好</span>
-              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#34d399"></span>教训</span>
-              <span class="galaxy-legend-item"><span class="galaxy-dot" style="background:#94a3b8"></span>实体</span>
-            </div>
-            <span id="galaxyStatsBadge" class="mini-pill" style="background:rgba(12,16,30,0.66);color:#e2e8f0">${esc(statLabel)}</span>
+            ${renderGalaxyLegendMarkup()}
+            <span id="galaxyStatsBadge" class="mini-pill galaxy-stats-badge">${esc(statLabel)}</span>
           </div>
           <div id="galaxyCanvasHost" class="galaxy-canvas-host"></div>
         </div>
@@ -1310,6 +1376,67 @@ function renderGalaxyShellMarkup(cog, isFullscreen = false) {
         </div>
       </div>
     `;
+}
+
+function renderGalaxyFullscreenPortal(cog) {
+    if (!galaxyModalRoot) return;
+    if (!galaxyFullscreen) {
+        setVisible(galaxyModalRoot, false);
+        galaxyModalRoot.setAttribute("aria-hidden", "true");
+        patchHtml(galaxyModalRoot, "");
+        return;
+    }
+    const st = galaxyData?.stats;
+    const statLabel = st
+        ? `${st.totalNodes} 星体 · ${st.totalEdges} 轨道 · ${st.semanticEdges} 语义边`
+        : `${cog.activeConclusions ?? cog.activeItems} 结论 · ${cog.entities} 实体 · ${cog.activeEdges} 活跃边`;
+    const dates = galaxyData?.timeline?.dates || [];
+    const tlIdx = galaxyOpts.timelineIndex >= 0 && galaxyOpts.timelineIndex < dates.length ? galaxyOpts.timelineIndex : Math.max(0, dates.length - 1);
+
+    setVisible(galaxyModalRoot, true);
+    galaxyModalRoot.setAttribute("aria-hidden", "false");
+    patchHtml(galaxyModalRoot, `
+      <div id="galaxyFullscreenModal" class="galaxy-fullscreen-backdrop ${galaxyHudHidden ? "hud-hidden" : ""}">
+        <div class="galaxy-fs-canvas-layer">
+          <div id="galaxyCanvasHost" class="galaxy-canvas-host"></div>
+        </div>
+
+        <div class="galaxy-fs-topbar">
+          <div class="galaxy-fs-pill-group">
+            ${renderGalaxyControlsMarkup(true)}
+          </div>
+          <div class="galaxy-fs-pill-group">
+            <button type="button" class="glass-btn sm" data-action="galaxy-hud-toggle" title="隐藏悬浮控制栏（按 H 键切换）">纯享 (H)</button>
+            <button id="galaxyWinFsBtn" type="button" class="glass-btn sm" data-action="galaxy-window-fullscreen" title="切换整块屏幕全屏显示">${galaxyWindowFullscreen ? "还原 ⤡" : "整屏 ⛶"}</button>
+            <button type="button" class="glass-btn sm primary" data-action="galaxy-fullscreen" title="退出 3D 全景（按 Esc 键）">退出 (Esc)</button>
+          </div>
+        </div>
+
+        <div class="galaxy-fs-reveal-pill">
+          <button type="button" class="glass-btn sm" data-action="galaxy-hud-toggle">显示界面 (H)</button>
+          <button type="button" class="glass-btn sm primary" data-action="galaxy-fullscreen">退出全屏</button>
+        </div>
+
+        <div class="galaxy-fs-bottom">
+          <div id="galaxyInspectorBox" class="galaxy-inspector galaxy-fs-inspector-wrap ${galaxySelectedNode ? "" : "is-idle"}">
+            <div class="muted-note" style="margin:0">拖拽旋转 · 滚轮缩放 · Shift/右键平移 · 点击星体聚焦 · 按 H 隐藏界面 · Esc 退出</div>
+          </div>
+          <div class="galaxy-fs-bottom-row">
+            <div class="galaxy-fs-bottom-left">
+              ${renderGalaxyLegendMarkup()}
+              <span id="galaxyStatsBadge" class="mini-pill galaxy-stats-badge">${esc(statLabel)}</span>
+            </div>
+            <div id="galaxyTimelineWrap" class="galaxy-timeline-row galaxy-fs-timeline-pill">
+              ${dates.length > 1 ? `
+                <span>时光轴</span>
+                <input id="galaxyTimelineSlider" type="range" min="0" max="${dates.length - 1}" value="${tlIdx}" />
+                <span id="galaxyTimelineLabel">${esc(dates[tlIdx])}</span>
+              ` : `<span>双时态星图：实时视图</span>`}
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
 }
 
 function renderEStage() {
@@ -1513,7 +1640,12 @@ function renderEStage() {
     } else {
         let tabBody = "";
         if (memoryCategory === "graph") {
-            tabBody = renderGalaxyShellMarkup(cog, false);
+            tabBody = galaxyFullscreen
+                ? `<div class="galaxy-placeholder-card">
+                     <div>✦ 当前正在 3D 记忆星系全景模式中</div>
+                     <button type="button" class="glass-btn sm primary" data-action="galaxy-fullscreen">退出全景返回面板</button>
+                   </div>`
+                : renderGalaxyShellMarkup(cog);
         } else if (memoryCategory === "rollups") {
             tabBody = `
               <div class="muted-note">Hindsight 原始会话 Rollup 暂存仓（定时采集落盘于此，不直写结论主库）：共 <strong>${cog.rollupsCount || 0}</strong> 条原始记录，其中待整理提炼 <strong>${cog.unconsolidatedRollups || 0}</strong> 条。</div>
@@ -1563,16 +1695,6 @@ function renderEStage() {
           </div>
         `;
     }
-
-    const fullscreenOverlay = galaxyFullscreen ? `
-      <div id="galaxyFullscreenModal" class="galaxy-fullscreen-backdrop">
-        <div class="card-head" style="margin-bottom:0">
-          <span class="card-title">✦ QLEX 3D 记忆星系全景（Engram Galaxy · 双时态与语义星图）</span>
-          <button type="button" class="glass-btn sm primary" data-action="galaxy-fullscreen">关闭全屏 ✕</button>
-        </div>
-        ${renderGalaxyShellMarkup(cog, true)}
-      </div>
-    ` : "";
 
     patchHtml(memoryStage, `
       <div class="stage-header">
@@ -1666,8 +1788,9 @@ function renderEStage() {
           ${rightPanelHtml}
         </div>
       </div>
-      ${fullscreenOverlay}
     `);
+
+    renderGalaxyFullscreenPortal(cog);
 
     if ((memoryCategory === "graph" && !memoryPreview) || galaxyFullscreen) {
         ensureGalaxyMounted();
@@ -2526,6 +2649,8 @@ function render() {
 
     const stages = [onboardingPanel, overviewStage, linkStage, memoryStage, workspaceStage, statusStage, insightsStage, settingsStage];
     if (!state.configured) {
+        exitGalaxyFullscreen({ rerender: false });
+        destroyGalaxyInstance();
         for (const s of stages) setVisible(s, s === onboardingPanel);
         renderOnboarding();
         return;
@@ -2543,7 +2668,10 @@ function render() {
     const currentStage = activeMap[activeSection] || overviewStage;
     for (const s of stages) setVisible(s, s === currentStage);
 
-    if (activeSection !== "memory") destroyGalaxyInstance();
+    if (activeSection !== "memory") {
+        exitGalaxyFullscreen({ rerender: false });
+        destroyGalaxyInstance();
+    }
     if (activeSection === "overview") renderQStage();
     else if (activeSection === "link") renderLStage();
     else if (activeSection === "memory") renderEStage();
@@ -2551,12 +2679,64 @@ function render() {
     else if (activeSection === "status") renderStatusStage();
     else if (activeSection === "insights") renderInsightsStage();
     else if (activeSection === "settings") renderSettingsStage();
+    syncLoadingButtonsDom();
 }
 
-async function runAction(btn, fn, { goToSection = null, success = "" } = {}) {
-    if (busy) return;
-    busy = true;
-    if (btn) btn.disabled = true;
+function inferActionLane(btn, explicitLane) {
+    if (explicitLane) return explicitLane;
+    const act = btn?.dataset?.action || btn?.id || "";
+    if (!act) return `anon:${Date.now()}`;
+    if (act === "sync-now" || act === "syncStatusBtn") return "sync";
+    if (act === "sync-local-skills" || act.includes("skill") || act.includes("conflict")) return "skills";
+    if (act.includes("memory") || act.includes("reflect") || act.includes("consolidate") || act.includes("migrate") || act.includes("reindex")) return "memory";
+    if (act.includes("project") || act.includes("bind-remote")) return "projects";
+    if (act.includes("update")) return "update";
+    if (act.includes("tailscale")) return "tailscale";
+    if (act.includes("pairing") || act.includes("invite") || act.includes("center") || act.includes("local") || act.includes("device")) return "pairing";
+    return `act:${act}`;
+}
+
+function laneBusyHint(lane) {
+    if (lane === "sync") return "全量双向同步正在进行中，可自由切换页面或操作其他模块…";
+    if (lane === "skills") return "Skills 正在后台对齐中，请稍候…";
+    if (lane === "memory") return "记忆引擎正在后台处理中，请稍候…";
+    if (lane === "projects") return "跨端项目同步正在进行中，请稍候…";
+    if (lane === "update") return "更新任务正在进行中，请稍候…";
+    return "当前操作正在进行中，请稍候…";
+}
+
+function syncLoadingButtonsDom() {
+    const syncRunningNow = pendingLanes.has("sync") || state?.syncStatus?.phase === "syncing";
+    const skillsRunningNow = pendingLanes.has("skills") || state?.skills?.phase === "syncing";
+    const memRunningNow = pendingLanes.has("memory") || state?.memoryArchive?.phase === "compressing" || state?.memoryArchive?.phase === "consolidating";
+    for (const el of document.querySelectorAll("[data-action='sync-now']")) {
+        el.classList.toggle("is-loading", syncRunningNow);
+        el.setAttribute("aria-busy", syncRunningNow ? "true" : "false");
+    }
+    for (const el of document.querySelectorAll("[data-action='sync-local-skills']")) {
+        el.classList.toggle("is-loading", skillsRunningNow);
+        el.setAttribute("aria-busy", skillsRunningNow ? "true" : "false");
+    }
+    for (const el of document.querySelectorAll("[data-action='sync-memory-now']")) {
+        el.classList.toggle("is-loading", memRunningNow);
+        el.setAttribute("aria-busy", memRunningNow ? "true" : "false");
+    }
+}
+
+async function runAction(btn, fn, { goToSection = null, success = "", lane = "", pendingNotice = "" } = {}) {
+    const key = inferActionLane(btn, lane);
+    if (pendingLanes.has(key)) {
+        notify(laneBusyHint(key), 2000);
+        return;
+    }
+    pendingLanes.add(key);
+    if (btn) {
+        btn.disabled = true;
+        btn.classList.add("is-loading");
+        btn.setAttribute("aria-busy", "true");
+    }
+    if (pendingNotice) notify(pendingNotice, 2200);
+    syncLoadingButtonsDom();
     try {
         const next = await fn();
         if (next && next.version) state = next;
@@ -2568,8 +2748,13 @@ async function runAction(btn, fn, { goToSection = null, success = "" } = {}) {
     } catch (err) {
         notify(String(err?.message || err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ""));
     } finally {
-        if (btn) btn.disabled = false;
-        busy = false;
+        pendingLanes.delete(key);
+        if (btn && btn.isConnected) {
+            btn.disabled = false;
+            btn.classList.remove("is-loading");
+            btn.removeAttribute("aria-busy");
+        }
+        syncLoadingButtonsDom();
     }
 }
 
@@ -2577,7 +2762,7 @@ closeButton.addEventListener("click", () => void window.qlex.closeWindow());
 minButton.addEventListener("click", () => void window.qlex.minimizeWindow());
 pinButton.addEventListener("click", () => void runAction(pinButton, () => window.qlex.togglePinWindow()));
 rolePill.addEventListener("click", () => { activeSection = "link"; render(); });
-syncStatusBtn.addEventListener("click", () => void runAction(syncStatusBtn, () => window.qlex.syncNow(), { success: "双向同步与归档完成" }));
+syncStatusBtn.addEventListener("click", () => void runAction(syncStatusBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…", success: "双向同步与归档完成" }));
 updatePillBtn.addEventListener("click", () => {
     const ph = state?.updater?.phase;
     if (ph === "ready") void runAction(updatePillBtn, () => window.qlex.updateInstall());
@@ -2599,7 +2784,7 @@ document.addEventListener("click", (event) => {
                 void runAction(actionBtn, () => window.qlex.joinCenter(code), { goToSection: "link" });
             } else void runAction(actionBtn, () => window.qlex.configureLocal(), { goToSection: "overview" });
         } else if (act === "sync-now") {
-            void runAction(actionBtn, () => window.qlex.syncNow(), { success: "双向同步与归档完成" });
+            void runAction(actionBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…", success: "双向同步与归档完成" });
         } else if (act === "sync-local-skills") {
             void runAction(actionBtn, async () => {
                 const next = await window.qlex.syncLocalSkills();
@@ -2610,7 +2795,7 @@ document.addEventListener("click", (event) => {
                     notify("本机 9 工具 Skills 已完成对齐");
                 }
                 return next;
-            });
+            }, { lane: "skills", pendingNotice: "正在后台对齐多工具 Skills…" });
         } else if (act === "resolve-all-conflicts") {
             void runAction(actionBtn, async () => {
                 const res = await window.qlex.resolveAllSkillConflicts("latest");
@@ -2750,9 +2935,28 @@ document.addEventListener("click", (event) => {
         } else if (act === "galaxy-refresh") {
             void refreshGalaxyData({ force: true });
         } else if (act === "galaxy-fullscreen") {
-            galaxyFullscreen = !galaxyFullscreen;
-            destroyGalaxyInstance();
-            renderEStage();
+            if (galaxyFullscreen) {
+                exitGalaxyFullscreen({ rerender: true });
+            } else {
+                destroyGalaxyInstance({ preserveCamera: true });
+                galaxyFullscreen = true;
+                galaxyHudHidden = false;
+                renderEStage();
+            }
+        } else if (act === "galaxy-hud-toggle") {
+            galaxyHudHidden = !galaxyHudHidden;
+            const modal = galaxyModalRoot?.querySelector("#galaxyFullscreenModal");
+            if (modal) modal.classList.toggle("hud-hidden", galaxyHudHidden);
+        } else if (act === "galaxy-window-fullscreen") {
+            const want = !galaxyWindowFullscreen;
+            void window.qlex.setWindowFullscreen?.(want).then(res => {
+                galaxyWindowFullscreen = Boolean(res?.fullscreen ?? want);
+                galaxyExpandedWindow = galaxyWindowFullscreen && galaxyFullscreen;
+                document.documentElement.classList.toggle("is-window-fullscreen", galaxyWindowFullscreen);
+                const btn = galaxyModalRoot?.querySelector("#galaxyWinFsBtn");
+                if (btn) btn.textContent = galaxyWindowFullscreen ? "还原 ⤡" : "整屏 ⛶";
+                requestAnimationFrame(() => galaxyInstance?.resize());
+            }).catch(() => {});
         } else if (act === "consolidate-memory-now") {
             void runAction(actionBtn, async () => {
                 const res = await window.qlex.consolidateMemoryNow({ force: true, triggerReason: "manual" });
@@ -3001,8 +3205,7 @@ document.addEventListener("click", (event) => {
     if (browseUri) {
         const uri = browseUri.dataset.browseUri;
         if (galaxyFullscreen) {
-            galaxyFullscreen = false;
-            destroyGalaxyInstance();
+            exitGalaxyFullscreen({ rerender: false });
         }
         void window.qlex.memoryBrowse({ uri, level: "L2" }).then(res => {
             memoryPreview = { kind: uri.startsWith("qlex://rollups/") ? "rollups" : "items", key: res.item?.title || uri, uri: res.uri, content: res.content };
@@ -3159,7 +3362,7 @@ document.addEventListener("input", (event) => {
         const idx = Math.max(0, Math.min(dates.length - 1, Number(t.value) || 0));
         galaxyOpts.timelineIndex = idx;
         const dStr = dates[idx];
-        const lbl = document.querySelector("#galaxyTimelineLabel");
+        const lbl = getGalaxyRoot()?.querySelector("#galaxyTimelineLabel");
         if (lbl && dStr) lbl.textContent = dStr;
         const cutoff = idx >= dates.length - 1 ? null : Date.parse(`${dStr}T23:59:59+08:00`);
         galaxyInstance?.setOptions({ asOfTs: Number.isFinite(cutoff) ? cutoff : null });
@@ -3265,13 +3468,14 @@ window.qlex.onNativeMaterial?.((mat) => {
 window.qlex.onStateChanged?.((next) => {
     const activeEl = document.activeElement;
     const editingControl = activeEl?.tagName === "SELECT" || activeEl?.tagName === "TEXTAREA" || activeEl?.tagName === "INPUT";
-    const updaterTick = next?.updater && JSON.stringify(next.updater) !== JSON.stringify(state?.updater);
     const activeGalaxyLive = activeSection === "memory" && ((memoryCategory === "graph" && !memoryPreview) || galaxyFullscreen);
-    if ((!busy || updaterTick) && !editingProject && !editingControl && !memoryRetainOpen && !memoryLlmConfigOpen && !memoryEmbeddingConfigOpen && !activeGalaxyLive) {
-        state = next;
+    state = next;
+    // Always refresh topbar sync/status indicators live even during background sync or 3D galaxy viewing
+    if (state?.configured) updateTopbarAndRail();
+    if (!editingProject && !editingControl && !memoryRetainOpen && !memoryLlmConfigOpen && !memoryEmbeddingConfigOpen && !activeGalaxyLive) {
         render();
-    } else if (activeGalaxyLive) {
-        state = next;
+    } else {
+        syncLoadingButtonsDom();
     }
 });
 
@@ -3298,7 +3502,34 @@ function openFromExternal(destination) {
 }
 
 window.qlex.onNavigate?.(openFromExternal);
-window.addEventListener("resize", () => { if (activeSection === "insights" && insightsTab === "usage") paintTrendCanvas(); });
+window.qlex.onFullscreenChanged?.((info) => {
+    galaxyWindowFullscreen = Boolean(info?.fullscreen);
+    if (!galaxyWindowFullscreen) galaxyExpandedWindow = false;
+    document.documentElement.classList.toggle("is-window-fullscreen", galaxyWindowFullscreen);
+    const btn = galaxyModalRoot?.querySelector("#galaxyWinFsBtn");
+    if (btn) btn.textContent = galaxyWindowFullscreen ? "还原 ⤡" : "整屏 ⛶";
+    requestAnimationFrame(() => galaxyInstance?.resize());
+});
+document.addEventListener("keydown", (event) => {
+    if (!galaxyFullscreen) return;
+    const tag = document.activeElement?.tagName;
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (event.key === "Escape") {
+        event.preventDefault();
+        exitGalaxyFullscreen({ rerender: true });
+        return;
+    }
+    if (!typing && !event.metaKey && !event.ctrlKey && !event.altKey && (event.key === "h" || event.key === "H")) {
+        event.preventDefault();
+        galaxyHudHidden = !galaxyHudHidden;
+        const modal = galaxyModalRoot?.querySelector("#galaxyFullscreenModal");
+        if (modal) modal.classList.toggle("hud-hidden", galaxyHudHidden);
+    }
+});
+window.addEventListener("resize", () => {
+    if (activeSection === "insights" && insightsTab === "usage") paintTrendCanvas();
+    if (galaxyInstance) galaxyInstance.resize();
+});
 
 /* Interactive Orbital Hub Hover / Focus Conduit Illumination + Sync Burst */
 (() => {
@@ -3346,18 +3577,18 @@ window.addEventListener("resize", () => { if (activeSection === "insights" && in
 })();
 
 setInterval(async () => {
-    if (!state?.configured || state.pairing.mode === "local" || (activeSection !== "link" && activeSection !== "status") || busy || refreshing || document.hidden) return;
+    if (!state?.configured || state.pairing.mode === "local" || (activeSection !== "link" && activeSection !== "status") || pendingLanes.has("pairing") || refreshing || document.hidden) return;
     if (["SELECT", "TEXTAREA", "INPUT"].includes(document.activeElement?.tagName)) return;
     refreshing = true;
     try {
         const next = await window.qlex.refreshPairing();
-        if (!busy && JSON.stringify(state.pairing) !== JSON.stringify(next.pairing)) {
+        if (!pendingLanes.has("pairing") && JSON.stringify(state.pairing) !== JSON.stringify(next.pairing)) {
             state = next;
             render();
         }
     } catch { /* ignore */ }
     finally { refreshing = false; }
-}, 4000);
+}, 6000);
 
 (async () => {
     try {

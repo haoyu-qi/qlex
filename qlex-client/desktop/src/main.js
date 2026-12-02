@@ -59,7 +59,8 @@ const trayFramesDir = (0, node_path_1.join)(electron_1.app.getAppPath(), "docs/a
 
 const DEFAULT_WINDOW = { width: 1080, height: 720 };
 const MENUBAR_POPOVER = { width: 352, height: 746 };
-const WINDOW_LIMITS = { minWidth: 880, minHeight: 620, maxWidth: 1800, maxHeight: 1400 };
+const WINDOW_LIMITS = { minWidth: 880, minHeight: 620 };
+const MAX_RESTORED_BOUNDS = { width: 2200, height: 1500 };
 const LIQUID_GLASS_SUPPORTED = process.platform === "darwin" && Number.parseInt(node_os_1.release(), 10) >= 25;
 
 let store;
@@ -83,9 +84,15 @@ let trayContextMenu;
 let trayStatus;
 let queuedPage;
 let persistBoundsTimer;
+let windowPreFullscreenBounds = null;
 let quitting = false;
 
 electron_1.app.setName("QLEX");
+if (!smoke) {
+    process.on("unhandledRejection", (reason) => {
+        console.warn("QLEX unhandledRejection:", reason?.message || reason);
+    });
+}
 if (smokeDirectory)
     electron_1.app.setPath("userData", smokeDirectory);
 
@@ -100,8 +107,60 @@ function themeWindowBackground(appearance) {
     return "#1e232c";
 }
 
-function nativeMaterialOptions(appearance = store?.snapshot().appearance, dashboard = false) {
+function isWindowFullscreenLike(target = window) {
+    if (!target || target.isDestroyed()) return false;
+    return Boolean(
+        (typeof target.isSimpleFullScreen === "function" && target.isSimpleFullScreen()) ||
+        target.isFullScreen() ||
+        target.isMaximized()
+    );
+}
+
+function notifyFullscreenState(target = window) {
+    if (!target || target.isDestroyed()) return false;
+    const fullscreen = isWindowFullscreenLike(target);
+    syncNativeMaterialVisibility(target, nativeMaterialOptions(store?.snapshot().appearance, false, target));
+    if (!target.webContents.isLoadingMainFrame()) {
+        target.webContents.send("qlex:fullscreen-changed", { fullscreen });
+    }
+    return fullscreen;
+}
+
+function setMainWindowFullscreen(enable) {
+    if (!window || window.isDestroyed()) return { fullscreen: false };
+    const want = Boolean(enable);
+    const currently = isWindowFullscreenLike(window);
+    if (want && !currently) {
+        windowPreFullscreenBounds = window.getBounds();
+    }
+    if (process.platform === "darwin") {
+        if (want) {
+            window.setSimpleFullScreen(true);
+        } else {
+            if (window.isSimpleFullScreen()) window.setSimpleFullScreen(false);
+            if (window.isFullScreen()) window.setFullScreen(false);
+            if (window.isMaximized()) window.unmaximize();
+            if (windowPreFullscreenBounds) {
+                const b = windowPreFullscreenBounds;
+                windowPreFullscreenBounds = null;
+                setTimeout(() => {
+                    if (window && !window.isDestroyed() && !isWindowFullscreenLike(window)) {
+                        window.setBounds(b, false);
+                    }
+                }, 40);
+            }
+        }
+    } else {
+        window.setFullScreen(want);
+        if (!want && window.isMaximized()) window.unmaximize();
+    }
+    const fullscreen = notifyFullscreenState(window);
+    return { fullscreen };
+}
+
+function nativeMaterialOptions(appearance = store?.snapshot().appearance, dashboard = false, targetWin = null) {
     const a = appearance || state_1.DEFAULT_APPEARANCE;
+    const flatCorners = Boolean(targetWin && isWindowFullscreenLike(targetWin));
     return {
         enabled: a.systemGlass !== false,
         liquidGlass: isLiquidGlassBackdrop(a.macBackdrop),
@@ -111,7 +170,7 @@ function nativeMaterialOptions(appearance = store?.snapshot().appearance, dashbo
         reducedTransparency: electron_1.nativeTheme.prefersReducedTransparency === true,
         highContrast: electron_1.nativeTheme.shouldUseHighContrastColors === true,
         dark: !isLightPreset(a),
-        radius: 14,
+        radius: flatCorners ? 0 : 14,
     };
 }
 
@@ -119,7 +178,7 @@ function applyAllNativeMaterials(appearance = store?.snapshot().appearance) {
     const winBg = process.platform === "win32" ? themeWindowBackground(appearance) : null;
     if (window && !window.isDestroyed()) {
         if (winBg) window.setBackgroundColor(winBg);
-        syncNativeMaterialVisibility(window, nativeMaterialOptions(appearance, false));
+        syncNativeMaterialVisibility(window, nativeMaterialOptions(appearance, false, window));
         window.setAlwaysOnTop(Boolean(appearance?.alwaysOnTop), appearance?.alwaysOnTop ? "floating" : "normal");
     }
     if (dashboardWindow && !dashboardWindow.isDestroyed()) {
@@ -227,53 +286,75 @@ function desktopState(state = store.snapshot()) {
     };
 }
 
+function withSoftTimeout(promise, ms, label = "operation") {
+    let timer;
+    return Promise.race([
+        Promise.resolve(promise).finally(() => clearTimeout(timer)),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${label} timeout (${Math.round(ms / 1000)}s)`)), ms);
+            timer.unref?.();
+        }),
+    ]);
+}
+
 async function runUnifiedSync() {
     if (syncRunning) return syncRunning;
     syncRunning = (async () => {
-        syncState = { phase: "syncing", label: "双向同步中…", detail: "正在同步中心/接入点记忆、项目、本机 Skills 与 Agent 检索技能", time: syncState.time };
-        broadcastState();
+        const setStep = (label, detail) => {
+            syncState = { phase: "syncing", label, detail, time: syncState.time };
+            broadcastState(undefined, { force: true });
+        };
+        setStep("1/4 采集刷新…", "正在刷新本机 Agent 用量与会话采集器");
         const snap = store.snapshot();
         try {
             if (pairing.view().mode !== "local") {
-                await pairing.refresh().catch(() => {});
+                await withSoftTimeout(pairing.refresh(), 10_000, "pairing.refresh").catch(() => {});
             }
 
-            // 1. Refresh native collectors (Hermes/Codex/DSH/Antigravity + MEMORY.md) & compress first so new context pushes to Center immediately
-            await usage.refresh().catch(err => console.warn("QLEX usage refresh warning:", err?.message || err));
+            // 1. Refresh native collectors (non-blocking chunked) & compress local memory
+            await withSoftTimeout(usage.refresh(), 30_000, "usage.refresh")
+                .catch(err => console.warn("QLEX usage refresh warning:", err?.message || err));
             if (snap.memoryAutoCompress !== false) {
-                await memoryArchive.compressNow();
+                setStep("2/4 记忆归档…", "正在增量压缩本地记忆并写入 Rollup 暂存仓");
+                await withSoftTimeout(memoryArchive.compressNow(), 25_000, "memory.compressNow")
+                    .catch(err => console.warn("QLEX memory compress warning:", err?.message || err));
             }
 
-            // 2. Core: Bidirectional Memory Sync (pull Center canonical snapshot + push local) & Project Sync
+            // 2. Core: Bidirectional Memory Sync & Project Sync
             if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected") {
+                setStep("3/4 中心同步…", "正在与中心节点双向同步记忆与项目");
                 await Promise.all([
-                    pairing.syncMemory().catch(err => console.warn("QLEX memory sync warning:", err?.message || err)),
-                    pairing.syncProjects().catch(err => console.warn("QLEX project sync warning:", err?.message || err)),
+                    withSoftTimeout(pairing.syncMemory(), 25_000, "pairing.syncMemory")
+                        .catch(err => console.warn("QLEX memory sync warning:", err?.message || err)),
+                    withSoftTimeout(pairing.syncProjects(), 35_000, "pairing.syncProjects")
+                        .catch(err => console.warn("QLEX project sync warning:", err?.message || err)),
                 ]);
             } else {
-                await pairing.syncProjects().catch(() => {});
+                await withSoftTimeout(pairing.syncProjects(), 20_000, "pairing.syncProjects").catch(() => {});
             }
 
-            // 3. Core: Universal Agent Skill & Skills Sync
+            // 3. Core: Universal Agent Skill & Skills Sync (single non-blocking pass — no duplicate full-disk scans)
+            setStep("4/4 对齐技能…", "正在非阻塞对齐本机多工具与中心 Skills");
             if (snap.skillSyncEnabled) {
-                installMemorySkill({ namespaces: snap.localSkillNamespaces });
-                skills.syncLocal(snap.localSkillNamespaces);
-                if (pairing.view().mode === "endpoint") {
-                    await skills.refresh(pairing, snap.localSkillNamespaces);
+                try { installMemorySkill({ namespaces: snap.localSkillNamespaces }); } catch { /* ignore */ }
+                if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected" && pairing.view().online) {
+                    await withSoftTimeout(skills.refresh(pairing, snap.localSkillNamespaces), 60_000, "skills.refresh")
+                        .catch(err => console.warn("QLEX skills refresh warning:", err?.message || err));
+                } else {
+                    await skills.syncLocalAsync(snap.localSkillNamespaces);
                 }
             } else {
-                skills.scanLocal(snap.localSkillNamespaces);
+                await skills.scanLocalAsync(snap.localSkillNamespaces);
             }
 
-            // 3. Auxiliary: background usage & Tailscale peer scan
-            void usage.refresh().catch(() => {});
+            // 4. Auxiliary: background Tailscale peer scan (usage already refreshed above — no duplicate refresh)
             void tailscale?.refreshAndDiscover().catch(() => {});
 
             syncState = { phase: "synced", label: "已同步", detail: "", time: Date.now() };
         } catch (err) {
             syncState = { phase: "error", label: "同步异常", detail: err?.message || "同步过程中出现异常", time: Date.now() };
         }
-        return broadcastState();
+        return broadcastState(undefined, { force: true });
     })().finally(() => { syncRunning = null; });
     return syncRunning;
 }
@@ -281,7 +362,7 @@ async function runUnifiedSync() {
 function persistBoundsSoon() {
     clearTimeout(persistBoundsTimer);
     persistBoundsTimer = setTimeout(() => {
-        if (!window || window.isDestroyed() || window.isMinimized()) return;
+        if (!window || window.isDestroyed() || window.isMinimized() || isWindowFullscreenLike(window)) return;
         const b = window.getBounds();
         store.setWindowBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
     }, 350);
@@ -292,8 +373,8 @@ function restoredBounds() {
     if (!saved || typeof saved.width !== "number" || saved.width < WINDOW_LIMITS.minWidth) return DEFAULT_WINDOW;
     const upgradedWidth = saved.width < DEFAULT_WINDOW.width && saved.height < 680 ? DEFAULT_WINDOW.width : saved.width;
     const upgradedHeight = saved.height < 680 ? DEFAULT_WINDOW.height : saved.height;
-    const width = Math.min(WINDOW_LIMITS.maxWidth, Math.max(WINDOW_LIMITS.minWidth, upgradedWidth));
-    const height = Math.min(WINDOW_LIMITS.maxHeight, Math.max(WINDOW_LIMITS.minHeight, upgradedHeight));
+    const width = Math.min(MAX_RESTORED_BOUNDS.width, Math.max(WINDOW_LIMITS.minWidth, upgradedWidth));
+    const height = Math.min(MAX_RESTORED_BOUNDS.height, Math.max(WINDOW_LIMITS.minHeight, upgradedHeight));
     if (typeof saved.x === "number" && typeof saved.y === "number") {
         const display = electron_1.screen.getDisplayMatching({ x: saved.x, y: saved.y, width, height });
         const area = display?.workArea;
@@ -340,11 +421,15 @@ function showWindow() {
     if (appearance?.alwaysOnTop) {
         created.setAlwaysOnTop(true, "floating");
     }
-    attachNativeMaterialVisibility(created, () => nativeMaterialOptions(store.snapshot().appearance, false));
-    syncNativeMaterialVisibility(created, nativeMaterialOptions(store.snapshot().appearance, false));
+    attachNativeMaterialVisibility(created, () => nativeMaterialOptions(store.snapshot().appearance, false, created));
+    syncNativeMaterialVisibility(created, nativeMaterialOptions(store.snapshot().appearance, false, created));
 
     created.on("move", () => { edgeDock?.follow(created); persistBoundsSoon(); });
     created.on("resize", persistBoundsSoon);
+    created.on("enter-full-screen", () => notifyFullscreenState(created));
+    created.on("leave-full-screen", () => notifyFullscreenState(created));
+    created.on("maximize", () => notifyFullscreenState(created));
+    created.on("unmaximize", () => notifyFullscreenState(created));
     created.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     created.webContents.on("will-navigate", (event) => event.preventDefault());
     created.once("ready-to-show", () => {
@@ -928,6 +1013,8 @@ function registerHandlers() {
             applyAllNativeMaterials(next.appearance);
             return broadcastState(next);
         },
+        "qlex:window-set-fullscreen": (enable) => setMainWindowFullscreen(Boolean(enable)),
+        "qlex:window-get-fullscreen": () => ({ fullscreen: isWindowFullscreenLike(window) }),
         "qlex:open-main-page": (page) => {
             if (menubarWindow && !menubarWindow.isDestroyed() && menubarWindow.isVisible()) {
                 menubarWindow.hide();
@@ -969,31 +1056,32 @@ function registerHandlers() {
         "qlex:set-skill-sync": async (enabled) => {
             store.setSkillSync(enabled);
             if (enabled) {
-                skills.scanLocal(store.snapshot().localSkillNamespaces);
-                void skills.refresh(pairing, store.snapshot().localSkillNamespaces);
+                await skills.scanLocalAsync(store.snapshot().localSkillNamespaces);
+                void skills.refresh(pairing, store.snapshot().localSkillNamespaces).then(() => broadcastState());
             }
             return broadcastState();
         },
-        "qlex:set-skill-namespaces": (namespaces) => {
+        "qlex:set-skill-namespaces": async (namespaces) => {
             const next = store.setLocalSkillNamespaces(namespaces);
-            skills.scanLocal(next.localSkillNamespaces);
+            await skills.scanLocalAsync(next.localSkillNamespaces);
             return broadcastState(next, { force: true });
         },
-        "qlex:set-skill-sync-policy": (patch) => {
+        "qlex:set-skill-sync-policy": async (patch) => {
             const next = store.setSkillSyncPolicy(patch);
-            skills.scanLocal(next.localSkillNamespaces);
+            await skills.scanLocalAsync(next.localSkillNamespaces);
             return broadcastState(next, { force: true });
         },
-        "qlex:toggle-skill-excluded": (input) => {
+        "qlex:toggle-skill-excluded": async (input) => {
             const next = store.toggleExcludedSkill(input?.name, input?.excluded);
-            skills.scanLocal(next.localSkillNamespaces);
+            await skills.scanLocalAsync(next.localSkillNamespaces);
             return broadcastState(next, { force: true });
         },
         "qlex:sync-local-skills": async () => {
             const snap = store.snapshot();
-            skills.syncLocal(snap.localSkillNamespaces);
-            if (snap.skillSyncEnabled && pairing.view().mode === "endpoint") {
-                await skills.refresh(pairing, snap.localSkillNamespaces);
+            if (snap.skillSyncEnabled && pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected" && pairing.view().online) {
+                await withSoftTimeout(skills.refresh(pairing, snap.localSkillNamespaces), 60_000, "skills.refresh");
+            } else {
+                await skills.syncLocalAsync(snap.localSkillNamespaces);
             }
             return broadcastState(undefined, { force: true });
         },
@@ -1080,10 +1168,10 @@ function registerHandlers() {
             const result = memoryArchive.migrateToHindsightLayout(opts || {});
             return { result, state: broadcastState(undefined, { force: true }) };
         },
-        "qlex:install-memory-skill": () => {
+        "qlex:install-memory-skill": async () => {
             const snap = store.snapshot();
             const result = installMemorySkill({ namespaces: snap.localSkillNamespaces });
-            skills.scanLocal(snap.localSkillNamespaces);
+            await skills.scanLocalAsync(snap.localSkillNamespaces);
             return { result, state: broadcastState() };
         },
         "qlex:memory-skill-status": () => getMemorySkillStatus({ namespaces: store.snapshot().localSkillNamespaces }),
@@ -1471,8 +1559,11 @@ else {
         });
         skills = createSkillSync(userDataDir, undefined, {
             getPolicy: () => store.snapshot().skillSyncPolicy,
+            deferInitialScan: !smoke,
         });
-        skills.scanLocal(store.snapshot().localSkillNamespaces);
+        if (smoke) {
+            skills.scanLocal(store.snapshot().localSkillNamespaces);
+        }
         memoryArchive = createMemoryArchiver({
             getArchiveDir: () => store.snapshot().memoryArchiveDir,
             getProjects: () => store.snapshot().projects,
@@ -1576,12 +1667,20 @@ else {
             }, 300_000).unref();
             setInterval(() => void tailscale.refreshAndDiscover().catch(console.warn), 45_000).unref();
             setInterval(() => {
+                if (syncRunning) return;
                 if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected") {
                     void pairing.syncMemory({ reason: "periodic" }).catch(console.warn);
                     void pairing.syncProjects().catch(console.warn);
                 }
-                if (store.snapshot().skillSyncEnabled) void skills.refresh(pairing, store.snapshot().localSkillNamespaces);
             }, 60_000).unref();
+            setInterval(() => {
+                if (syncRunning) return;
+                if (store.snapshot().skillSyncEnabled) {
+                    void skills.refresh(pairing, store.snapshot().localSkillNamespaces)
+                        .then(() => broadcastState())
+                        .catch(console.warn);
+                }
+            }, 300_000).unref();
             // Auto daily/weekly/monthly memory compression every 30 minutes (and push/pull with Center on Endpoint)
             setInterval(() => {
                 if (store.snapshot().memoryAutoCompress !== false) {
@@ -1763,28 +1862,32 @@ else {
         };
         refresh();
         if (!smoke) {
-            if (store.snapshot().skillSyncEnabled) {
-                try {
-                    installMemorySkill({ namespaces: store.snapshot().localSkillNamespaces });
-                    skills.scanLocal(store.snapshot().localSkillNamespaces);
-                } catch (err) {
-                    console.warn("QLEX memory skill install warning:", err?.message || err);
-                }
-            }
-            void pairing.refresh().then(async () => {
-                if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected") {
-                    await Promise.all([
-                        pairing.syncProjects().catch(err => console.warn("QLEX startup project sync:", err?.message || err)),
-                        pairing.syncMemory().catch(err => console.warn("QLEX startup memory sync:", err?.message || err)),
-                    ]);
-                } else {
-                    await pairing.syncProjects().catch(() => {});
-                }
-                if (store.snapshot().skillSyncEnabled) {
-                    await skills.refresh(pairing, store.snapshot().localSkillNamespaces).catch(console.warn);
-                }
-                broadcastState(undefined, { force: true });
-            }).catch(console.warn);
+            setTimeout(() => {
+                void (async () => {
+                    if (store.snapshot().skillSyncEnabled) {
+                        try {
+                            installMemorySkill({ namespaces: store.snapshot().localSkillNamespaces });
+                        } catch (err) {
+                            console.warn("QLEX memory skill install warning:", err?.message || err);
+                        }
+                    }
+                    await skills.scanLocalAsync(store.snapshot().localSkillNamespaces).catch(console.warn);
+                    broadcastState(undefined, { force: true });
+                    await pairing.refresh().catch(console.warn);
+                    if (pairing.view().mode === "endpoint" && pairing.view().endpoint?.status === "connected") {
+                        await Promise.all([
+                            pairing.syncProjects().catch(err => console.warn("QLEX startup project sync:", err?.message || err)),
+                            pairing.syncMemory().catch(err => console.warn("QLEX startup memory sync:", err?.message || err)),
+                        ]);
+                    } else {
+                        await pairing.syncProjects().catch(() => {});
+                    }
+                    if (store.snapshot().skillSyncEnabled) {
+                        await skills.refresh(pairing, store.snapshot().localSkillNamespaces).catch(console.warn);
+                    }
+                    broadcastState(undefined, { force: true });
+                })().catch(console.warn);
+            }, 220).unref();
         }
         setInterval(refresh, 10_000).unref();
     }).catch((error) => {

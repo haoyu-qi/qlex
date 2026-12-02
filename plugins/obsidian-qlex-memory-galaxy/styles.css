@@ -87,7 +87,7 @@
 
 .qmg-viewport {
   position: relative;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 280px;
   border-radius: 12px;
   overflow: hidden;
@@ -95,8 +95,11 @@
 }
 
 .qmg-canvas-host {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
+  overflow: hidden;
 }
 
 .qmg-hud {
