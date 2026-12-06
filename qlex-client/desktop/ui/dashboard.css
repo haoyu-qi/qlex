@@ -40,17 +40,46 @@ html.native-liquid-glass .dash-shell {
 }
 html.platform-win32,
 html.platform-win32 body {
-  border-radius: 0;
-  background: rgb(var(--glass-rgb));
+  border-radius: 8px;
+  background: transparent;
 }
 html.platform-win32 .dash-shell {
-  border-radius: 0;
-  clip-path: none;
-  background: rgb(var(--glass-rgb));
+  border-radius: 8px;
+  clip-path: inset(0 round 8px);
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 64% 52% at 54% 28%, rgba(var(--blue-rgb), 0.10), transparent 72%),
+    var(--glass);
   border: 1px solid rgba(var(--line-rgb), 0.16);
-  box-shadow: none;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(var(--overlay-rgb), 0.11);
+  -webkit-backdrop-filter: blur(28px) saturate(135%);
+  backdrop-filter: blur(28px) saturate(135%);
+}
+html.platform-win32.win-backdrop-acrylic .dash-shell {
+  -webkit-backdrop-filter: blur(36px) saturate(148%);
+  backdrop-filter: blur(36px) saturate(148%);
+}
+html.platform-win32.win-backdrop-solid .dash-shell,
+html.platform-win32.system-glass-disabled .dash-shell,
+html.platform-win32 body.flat .dash-shell {
+  background: rgb(var(--glass-rgb));
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+html.platform-win32 body.light-theme .dash-shell {
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+html.is-window-fullscreen,
+html.is-window-fullscreen body,
+html.is-window-fullscreen .dash-shell,
+html.is-window-maximized,
+html.is-window-maximized body,
+html.is-window-maximized .dash-shell {
+  border-radius: 0 !important;
+  clip-path: none !important;
+  border: none !important;
+  box-shadow: none !important;
 }
 
 /* Header & Brand Emblem */
@@ -124,6 +153,65 @@ html.platform-win32 .dash-shell {
   background: rgba(244, 119, 136, 0.24);
   border-color: rgba(244, 119, 136, 0.48);
   color: #ffd5dc;
+}
+.dash-win-caption .win-glyph { display: none; }
+#maxBtn,
+html.platform-darwin #maxBtn { display: none; }
+
+html.platform-win32 .dash-header {
+  padding: 8px 8px 8px 16px;
+}
+html.platform-win32 .dash-win-caption {
+  width: 36px;
+  height: 32px;
+  border-radius: 6px !important;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none !important;
+  color: rgba(var(--line-rgb), 0.88);
+}
+html.platform-win32 .dash-win-caption .dash-glyph-legacy { display: none; }
+html.platform-win32 .dash-win-caption .win-glyph {
+  display: block;
+  width: 11px;
+  height: 11px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.15;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+html.platform-win32 #maxBtn { display: inline-flex; }
+html.platform-win32 #maxBtn .win-glyph-restore { display: none; }
+html.platform-win32.is-window-maximized #maxBtn .win-glyph-max,
+html.platform-win32.is-window-fullscreen #maxBtn .win-glyph-max { display: none; }
+html.platform-win32.is-window-maximized #maxBtn .win-glyph-restore,
+html.platform-win32.is-window-fullscreen #maxBtn .win-glyph-restore { display: block; }
+html.platform-win32 .dash-win-caption:hover {
+  transform: none !important;
+  box-shadow: none !important;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+  color: var(--text);
+}
+html.platform-win32 body.light-theme .dash-win-caption {
+  color: rgba(24, 28, 36, 0.82);
+}
+html.platform-win32 body.light-theme .dash-win-caption:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: #11151b;
+}
+html.platform-win32 .dash-header-actions #closeBtn:hover,
+html.platform-win32 body.light-theme .dash-header-actions #closeBtn:hover {
+  background: #c42b1c;
+  border-color: rgba(196, 43, 28, 0.9);
+  color: #ffffff;
+}
+html.platform-win32 .dash-card-k,
+html.platform-win32 .dash-section-title small,
+html.platform-win32 .dash-breakdown-title,
+html.platform-win32 .dash-bd-pct {
+  font-weight: 500;
 }
 
 /* Tabs & Time Range Bar */

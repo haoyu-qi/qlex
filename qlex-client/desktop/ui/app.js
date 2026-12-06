@@ -5,6 +5,7 @@
 const shell = document.querySelector("#shell");
 const closeButton = document.querySelector("#closeButton");
 const minButton = document.querySelector("#minButton");
+const maxButton = document.querySelector("#maxButton");
 const pinButton = document.querySelector("#pinButton");
 const liveDot = document.querySelector("#liveDot");
 const rolePill = document.querySelector("#rolePill");
@@ -104,6 +105,7 @@ let noticeTimer = null;
 let pendingDestination = null;
 let lastAppearanceFp = "";
 let lastMaterialFp = "";
+let localWinBackdrop = "";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const fmtNum = (v) => v == null ? "—" : new Intl.NumberFormat("zh-CN").format(Math.round(v));
@@ -2550,7 +2552,23 @@ function renderSettingsStage() {
                 <input id="glassOpacityRange" class="glass-range" type="range" min="20" max="100" value="${a.glassOpacity ?? 68}" />
               `}
             ` : `
-              <div class="muted-note">Windows 已启用原生高清渲染模式（支持 ClearType 字体抗锯齿、原生圆角窗口与托盘面板自适应定位）。</div>
+              <div class="settings-row">
+                <span class="settings-label">启用 Windows 11 原生透明材质</span>
+                <input id="systemGlassInput" class="settings-switch" type="checkbox" ${a.systemGlass !== false ? "checked" : ""} />
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Windows 11 窗口材质</span>
+                <select id="winBackdropSelect" class="glass-select" style="width:196px" ${a.systemGlass === false ? "disabled" : ""}>
+                  <option value="mica" ${(a.winBackdrop || "mica") === "mica" ? "selected" : ""}>Win11 云母 (Mica)</option>
+                  <option value="acrylic" ${a.winBackdrop === "acrylic" ? "selected" : ""}>亚克力半透明 (Acrylic)</option>
+                  <option value="solid" ${a.winBackdrop === "solid" ? "selected" : ""}>高清实色 (ClearType 优先)</option>
+                </select>
+              </div>
+              ${a.systemGlass !== false && (a.winBackdrop || "mica") !== "solid" ? `
+                <div class="settings-row"><span class="settings-label">透明材质不透明度</span><span class="card-meta" id="opacityValueLabel">${a.glassOpacity ?? 68}%</span></div>
+                <input id="glassOpacityRange" class="glass-range" type="range" min="35" max="100" value="${a.glassOpacity ?? 68}" />
+              ` : ""}
+              <div class="muted-note">Windows 已启用 Fluent 8px 圆角、ClearType 字体渲染、高 DPI 边框与托盘自适应定位。</div>
             `}
           </div>
 
@@ -2758,8 +2776,36 @@ async function runAction(btn, fn, { goToSection = null, success = "", lane = "",
     }
 }
 
+function syncMaxButtonUi(maximized) {
+    const isMax = Boolean(maximized);
+    document.documentElement.classList.toggle("is-window-maximized", isMax);
+    if (maxButton) {
+        maxButton.title = isMax ? "还原" : "最大化";
+        maxButton.setAttribute("aria-label", isMax ? "还原" : "最大化");
+        maxButton.classList.toggle("is-maximized", isMax);
+    }
+}
+
 closeButton.addEventListener("click", () => void window.qlex.closeWindow());
 minButton.addEventListener("click", () => void window.qlex.minimizeWindow());
+maxButton?.addEventListener("click", async () => {
+    if (typeof window.qlex.maximizeWindow === "function") {
+        const res = await window.qlex.maximizeWindow();
+        if (res && typeof res.maximized === "boolean") {
+            syncMaxButtonUi(res.maximized);
+        } else if (typeof window.qlex.isMaximizedWindow === "function") {
+            const st = await window.qlex.isMaximizedWindow();
+            syncMaxButtonUi(typeof st === "boolean" ? st : st?.maximized);
+        }
+    } else if (typeof window.qlex.setWindowFullscreen === "function") {
+        const res = await window.qlex.setWindowFullscreen(!galaxyWindowFullscreen);
+        if (res && typeof res.fullscreen === "boolean") {
+            galaxyWindowFullscreen = res.fullscreen;
+            document.documentElement.classList.toggle("is-window-fullscreen", galaxyWindowFullscreen);
+            syncMaxButtonUi(galaxyWindowFullscreen);
+        }
+    }
+});
 pinButton.addEventListener("click", () => void runAction(pinButton, () => window.qlex.togglePinWindow()));
 rolePill.addEventListener("click", () => { activeSection = "link"; render(); });
 syncStatusBtn.addEventListener("click", () => void runAction(syncStatusBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…", success: "双向同步与归档完成" }));
@@ -3338,6 +3384,18 @@ document.addEventListener("change", (event) => {
     if (t.id === "sessionSourceFilter") { sessionSource = t.value; renderInsightsStage(); return; }
     if (t.id === "systemGlassInput") { void runAction(t, () => window.qlex.updateAppearance({ systemGlass: t.checked })); return; }
     if (t.id === "macBackdropSelect") { void runAction(t, () => window.qlex.updateAppearance({ macBackdrop: t.value, systemGlass: true })); return; }
+    if (t.id === "winBackdropSelect") {
+        const chosen = t.value;
+        localWinBackdrop = chosen;
+        void runAction(t, async () => {
+            const next = await window.qlex.updateAppearance({ winBackdrop: chosen, systemGlass: true });
+            if (next?.appearance && !next.appearance.winBackdrop) {
+                next.appearance.winBackdrop = chosen;
+            }
+            return next;
+        });
+        return;
+    }
     if (t.id === "edgeDockSelect") { void runAction(t, () => window.qlex.setEdgeDock(t.value)); return; }
     if (t.id === "edgeDockModeSelect") { void runAction(t, () => window.qlex.setEdgeDockMode(t.value)); return; }
     if (t.id === "alwaysOnTopInput") { void runAction(t, () => window.qlex.updateAppearance({ alwaysOnTop: t.checked })); return; }
@@ -3470,6 +3528,9 @@ window.qlex.onStateChanged?.((next) => {
     const editingControl = activeEl?.tagName === "SELECT" || activeEl?.tagName === "TEXTAREA" || activeEl?.tagName === "INPUT";
     const activeGalaxyLive = activeSection === "memory" && ((memoryCategory === "graph" && !memoryPreview) || galaxyFullscreen);
     state = next;
+    if (state?.appearance && localWinBackdrop && !state.appearance.winBackdrop) {
+        state.appearance.winBackdrop = localWinBackdrop;
+    }
     // Always refresh topbar sync/status indicators live even during background sync or 3D galaxy viewing
     if (state?.configured) updateTopbarAndRail();
     if (!editingProject && !editingControl && !memoryRetainOpen && !memoryLlmConfigOpen && !memoryEmbeddingConfigOpen && !activeGalaxyLive) {
@@ -3509,6 +3570,9 @@ window.qlex.onFullscreenChanged?.((info) => {
     const btn = galaxyModalRoot?.querySelector("#galaxyWinFsBtn");
     if (btn) btn.textContent = galaxyWindowFullscreen ? "还原 ⤡" : "整屏 ⛶";
     requestAnimationFrame(() => galaxyInstance?.resize());
+});
+window.qlex.onMaximizeChanged?.((info) => {
+    syncMaxButtonUi(typeof info === "boolean" ? info : info?.maximized);
 });
 document.addEventListener("keydown", (event) => {
     if (!galaxyFullscreen) return;
@@ -3584,6 +3648,9 @@ setInterval(async () => {
         const next = await window.qlex.refreshPairing();
         if (!pendingLanes.has("pairing") && JSON.stringify(state.pairing) !== JSON.stringify(next.pairing)) {
             state = next;
+    if (state?.appearance && localWinBackdrop && !state.appearance.winBackdrop) {
+        state.appearance.winBackdrop = localWinBackdrop;
+    }
             render();
         }
     } catch { /* ignore */ }
@@ -3595,6 +3662,10 @@ setInterval(async () => {
         state = await window.qlex.getState();
         const mat = await window.qlex.getNativeMaterial();
         if (mat) state.nativeMaterial = mat;
+        if (typeof window.qlex.isMaximizedWindow === "function") {
+            const maxState = await window.qlex.isMaximizedWindow().catch(() => null);
+            if (maxState != null) syncMaxButtonUi(typeof maxState === "boolean" ? maxState : maxState?.maximized);
+        }
         if (pendingDestination) openFromExternal(pendingDestination);
         else render();
     } catch {

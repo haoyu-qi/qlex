@@ -82,8 +82,15 @@
         const rawOpacity = glassRendering
             ? glassRendering.renderedGlassOpacity(appearance, { platform: resolvedPlatform })
             : Math.max(0.15, Math.min(1, Number(appearance.glassOpacity ?? 68) / 100));
-        // On Windows, solid DWM window + high-opacity surface keeps ClearType text razor-sharp without see-through artifacts
-        const opacity = isWin ? Math.max(0.96, rawOpacity) : rawOpacity;
+        const winBackdrop = ["mica", "acrylic", "solid"].includes(appearance.winBackdrop)
+            ? appearance.winBackdrop
+            : "mica";
+        const winTranslucent = isWin && appearance.systemGlass !== false && winBackdrop !== "solid";
+        const opacity = isWin
+            ? (winTranslucent
+                ? (winBackdrop === "acrylic" ? Math.max(0.68, rawOpacity * 0.88) : Math.max(0.78, rawOpacity))
+                : 0.98)
+            : rawOpacity;
 
         const vars = {
             "--glass-rgb": preset.bgRgb,
@@ -105,7 +112,13 @@
         for (const [k, v] of Object.entries(vars)) {
             rootEl.style.setProperty(k, v);
         }
-        rootEl.classList.toggle("system-glass-disabled", appearance.systemGlass === false || isWin);
+        rootEl.classList.toggle("system-glass-disabled", appearance.systemGlass === false || (isWin && !winTranslucent));
+        for (const node of [rootEl, bodyEl]) {
+            if (!node) continue;
+            node.classList.toggle("win-backdrop-mica", isWin && winTranslucent && winBackdrop === "mica");
+            node.classList.toggle("win-backdrop-acrylic", isWin && winTranslucent && winBackdrop === "acrylic");
+            node.classList.toggle("win-backdrop-solid", isWin && !winTranslucent);
+        }
         bodyEl?.classList.toggle("light-theme", preset.light);
         return preset;
     }

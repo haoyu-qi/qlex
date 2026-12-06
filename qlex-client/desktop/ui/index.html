@@ -7,6 +7,7 @@
   <title>QLEX</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="../vendor/token-monitor/glassRendering.js" defer></script>
+  <script src="tauri-bridge.js" defer></script>
   <script src="theme.js" defer></script>
   <script src="ui-moments.js" defer></script>
   <script src="memory-galaxy-3d.js" defer></script>
@@ -15,14 +16,26 @@
 <body>
   <main id="shell" class="shell" tabindex="-1">
     <!-- Top Draggable Titlebar -->
-    <header class="topbar">
+    <header class="topbar" data-tauri-drag-region>
       <div class="topbar-left">
         <div class="traffic-lights" aria-label="窗口控制">
-          <button id="closeButton" class="tl-dot close" type="button" title="关闭窗口"></button>
-          <button id="minButton" class="tl-dot min" type="button" title="最小化"></button>
-          <button id="pinButton" class="tl-dot pin" type="button" title="窗口置顶"></button>
+          <button id="closeButton" class="tl-dot close" type="button" title="关闭窗口" aria-label="关闭窗口">
+            <svg class="win-glyph" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>
+          </button>
+          <button id="minButton" class="tl-dot min" type="button" title="最小化" aria-label="最小化">
+            <svg class="win-glyph" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8"/></svg>
+          </button>
+          <button id="maxButton" class="tl-dot max" type="button" title="最大化" aria-label="最大化">
+            <svg class="win-glyph win-glyph-max" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="0.8"/></svg>
+            <svg class="win-glyph win-glyph-restore" viewBox="0 0 12 12" aria-hidden="true"><path d="M3.8 3.8V2.2h6v6H8.2M2.2 3.8h6v6h-6z"/></svg>
+          </button>
+          <button id="pinButton" class="tl-dot pin" type="button" title="窗口置顶" aria-label="窗口置顶">
+            <svg class="win-glyph" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.3 2h3.4l-.45 2.9 1.55 1.55v.8H6.5v2.9L6 10.8l-.5-.65V7.25H3.2v-.8L4.75 4.9 4.3 2Z"/></svg>
+          </button>
         </div>
         <div class="brand-cluster">
+          <img class="win-brand-logo" src="../../docs/assets/brand/logo.svg" alt="" />
+          <span class="win-brand-title">QLEX</span>
           <span id="liveDot" class="live-dot" title="节点状态"></span>
           <button id="rolePill" class="role-badge hidden" type="button" title="切换到互联与穿透">本机</button>
         </div>

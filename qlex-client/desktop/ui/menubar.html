@@ -7,6 +7,7 @@
   <title>QLEX 菜单栏状态面板</title>
   <link rel="stylesheet" href="menubar.css" />
   <script src="../vendor/token-monitor/glassRendering.js" defer></script>
+  <script src="tauri-bridge.js" defer></script>
   <script src="theme.js" defer></script>
   <script src="ui-moments.js" defer></script>
   <script src="menubar.js" defer></script>
@@ -35,16 +36,16 @@
     <!-- Dynamic Version Update & Download Progress Card -->
     <section id="mbUpdateBanner" class="mb-wide-card mb-update-card" hidden></section>
 
-    <!-- 2x3 Modular Bento Grid (状态 / 同步 / 记忆 / 项目 / 穿透 / Skills) -->
+    <!-- 2x2 Core Bento Grid (节点与穿透 / 双向同步 / 认知记忆 / 共享工程) -->
     <section id="mbBentoGrid" class="mb-bento-grid"></section>
 
-    <!-- Agent Skill & Sync Coverage Ring Card (matches reference Battery + 3 Rings card) -->
+    <!-- Full-Width Agent Skills & 3-Ring Card -->
     <section id="mbRingsCard" class="mb-wide-card"></section>
 
-    <!-- Active Projects / Nodes List Card (matches reference Process Table) -->
+    <!-- Compact Active Projects & Nodes List -->
     <section id="mbListCard" class="mb-wide-card mb-list-card"></section>
 
-    <!-- Bottom Quick Controls + 3 Summary KPIs -->
+    <!-- Clean Footer Action Strip -->
     <footer id="mbFooterCard" class="mb-wide-card mb-footer-card"></footer>
   </main>
 </body>

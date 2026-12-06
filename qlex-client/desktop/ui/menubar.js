@@ -331,27 +331,31 @@ function render() {
     ];
     patchHtml(mbMetaPills, pills.map(p => `<span class="mb-meta-pill${p.flex ? " flex" : ""}" title="${esc(p.text)}">${esc(p.text)}</span>`).join(""));
 
-    // 1. 状态卡片（中心点/接入点）
+    // 1. 节点与穿透卡片 (Node + Tailscale combined)
     const connectedPeers = (net.peers || []).filter(p => p.status === "connected").length;
     const onlinePeers = (net.peers || []).filter(p => p.online).length;
     const pendingPeers = (net.peers || []).filter(p => p.status === "pending").length;
-    const nodeTagClass = net.mode === "local" ? "" : net.online ? "ok" : "warn";
-    const nodeTagText = net.mode === "center" ? (net.online ? "运行中" : "未启动")
-        : net.mode === "endpoint" ? (net.online ? "已连接" : "离线") : "单机";
+    const tsTagClass = ts.online ? "ok" : net.mode === "local" ? "" : "warn";
+    const tsTagText = ts.mode === "embedded" && ts.online ? "tsnet" : ts.online ? "已穿透" : (net.mode === "center" ? (net.online ? "运行中" : "未启动") : net.mode === "endpoint" ? (net.online ? "已连接" : "离线") : "单机");
     const nodeMetric = net.mode === "center" ? `${onlinePeers}<small>/${connectedPeers} 节点</small>`
-        : net.mode === "endpoint" ? (net.online ? "在线" : "离线") : "本机";
-    const nodeSub = net.mode === "center" ? `端口 ${net.port} · ${pendingPeers} 待确认`
-        : net.mode === "endpoint" ? `${net.endpoint?.name || net.endpoint?.address || "中心节点"}`
-        : "可随时设为中心或接入";
-    const eqLit = net.mode === "local" ? 5 : net.online ? 9 : 2;
-    const eqBars = Array.from({ length: 10 }, (_, i) => `<span class="mb-eq-bar ${i < eqLit ? (net.online || net.mode === "local" ? "on" : "warn") : ""}" style="--eq-i:${i}"></span>`).join("");
+        : net.mode === "endpoint" ? (net.online ? "在线" : "离线")
+        : ts.online ? `<span data-count-key="tsCenters" data-count-to="${(ts.discoveredCenters || []).length}" data-count-fmt="raw">${(ts.discoveredCenters || []).length}</span><small> 台中心</small>`
+        : "本机";
+    const tsAddrHint = ts.online ? (ts.self?.ip || ts.self?.dnsName || "Tailnet") : "";
+    const nodeSub = net.mode === "center"
+        ? `端口 ${net.port} · ${pendingPeers} 待确认${tsAddrHint ? ` · ${tsAddrHint}` : ""}`
+        : net.mode === "endpoint"
+            ? `${net.endpoint?.name || net.endpoint?.address || "中心节点"}${tsAddrHint ? ` · ${tsAddrHint}` : ""}`
+            : tsAddrHint ? `${tsAddrHint} · 可设为中心或接入` : "可设为中心或点击标签扫描穿透";
+    const eqLit = ts.online ? 10 : net.mode === "local" ? 5 : net.online ? 8 : 2;
+    const eqBars = Array.from({ length: 10 }, (_, i) => `<span class="mb-eq-bar ${i < eqLit ? (ts.online || net.online || net.mode === "local" ? "on" : "warn") : ""}" style="--eq-i:${i}"></span>`).join("");
 
-    // 2. 同步状态卡片
+    // 2. 双向同步卡片
     const syncTagClass = syncSt.phase === "synced" ? "ok" : syncSt.phase === "syncing" ? "blue" : syncSt.phase === "error" ? "err" : "warn";
     const syncTimeText = fmtShortTime(syncSt.time);
     const syncMetricText = syncSt.phase === "syncing" ? "同步中" : syncSt.phase === "synced" ? "正常" : syncSt.phase === "conflict" ? `冲突 ${sk.conflicts}` : "待同步";
 
-    // 3. 记忆状态卡片
+    // 3. 认知记忆卡片
     const memRatio = Math.max(8, Math.min(100, mem.compressionRatio || 0));
     const cons = mem.consolidation || {};
     const llmCfg = state.centerMemoryLlm || {};
@@ -364,35 +368,26 @@ function render() {
                 : cons.revision ? `权威 #${cons.revision}`
                     : `压缩 ${mem.compressionRatio ?? 0}%`;
     const memSubText = net.mode === "center"
-        ? `${llmCfg.configured ? `LLM · ${llmCfg.nextTriggerLabel || "定时"}` : `规则 · ${llmCfg.nextTriggerLabel || "定时"}`} · 日${counts.daily}/周${counts.weekly}/月${counts.monthly}`
+        ? `${cog.entities || 0} 实体 · ${llmCfg.configured ? "LLM" : "规则"} · 日${counts.daily}/周${counts.weekly}/月${counts.monthly}`
         : net.mode === "endpoint"
-            ? `自动同步中心${cons.syncedCenterRevision ? ` #${cons.syncedCenterRevision}` : ""} · ${net.syncMeta?.lastMemorySync?.time ? fmtShortTime(net.syncMeta.lastMemorySync.time) : "待同步"} · ${cog.entities || 0} 实体`
+            ? `${cog.entities || 0} 实体 · ${cog.activeEdges || 0} 边 · 日${counts.daily}/周${counts.weekly}/月${counts.monthly}`
             : `${cog.entities || 0} 实体 · ${cog.activeEdges || 0} 边 · 日${counts.daily}/周${counts.weekly}/月${counts.monthly}`;
 
-    // 4. 项目同步卡片
+    // 4. 共享工程卡片
     const totalProj = boundProjects.length + remoteProjects.length;
     const boundPct = totalProj > 0 ? Math.round((boundProjects.length / totalProj) * 100) : 0;
-
-    // 5. Tailscale 穿透卡片
-    const tsTagClass = ts.online ? "ok" : "warn";
-    const tsTagText = ts.mode === "embedded" && ts.online ? "tsnet" : ts.online ? "已穿透" : "未连接";
-    const tsMetric = ts.online ? `<span data-count-key="tsCenters" data-count-to="${(ts.discoveredCenters || []).length}" data-count-fmt="raw">${(ts.discoveredCenters || []).length}</span><small> 台中心</small>` : "离线";
-    const tsSub = ts.online ? (ts.self?.dnsName || ts.self?.ip || "Tailnet 在线") : "支持一键启动内嵌 tsnet";
-
-    // 6. Skills 同步卡片
-    const skTagClass = sk.conflicts > 0 ? "warn" : sk.missingLinks > 0 ? "blue" : "ok";
-    const skTagText = sk.conflicts > 0 ? `冲突 ${sk.conflicts}` : sk.missingLinks > 0 ? `待齐 ${sk.missingLinks}` : "已对齐";
+    const totalFiles = boundProjects.reduce((s, p) => s + (p.fileCount || 0), 0);
 
     const syncSpeed = syncSt.phase === "syncing" ? "1.3s" : "3.6s";
     patchHtml(mbBentoGrid, `
       <div class="mb-card" data-open-page="devices">
         <div class="mb-card-head">
-          <span class="mb-card-title"><i class="dot live" style="background:var(--success)"></i>节点状态</span>
-          <span class="mb-tag ${nodeTagClass}">${nodeTagText}</span>
+          <span class="mb-card-title"><i class="dot live" style="background:var(--success)"></i>节点与穿透</span>
+          <button type="button" class="mb-tag mb-tag-btn ${tsTagClass}" data-action="tailscale-scan" title="点击扫描 Tailscale / tsnet 穿透节点">${esc(tsTagText)}</button>
         </div>
         <div class="mb-card-metric">${nodeMetric}</div>
         <div class="mb-eq-bars">${eqBars}</div>
-        <div class="mb-card-sub">${esc(nodeSub)}</div>
+        <div class="mb-card-sub" title="${esc(nodeSub)}">${esc(nodeSub)}</div>
       </div>
 
       <div class="mb-card" data-action="sync-now">
@@ -417,71 +412,40 @@ function render() {
 
       <div class="mb-card" data-open-page="memory">
         <div class="mb-card-head">
-          <span class="mb-card-title"><i class="dot live" style="background:var(--purple)"></i>记忆同步</span>
+          <span class="mb-card-title"><i class="dot live" style="background:var(--purple)"></i>认知记忆</span>
           <span class="mb-tag ${memTagCls}">${esc(memTagText)}</span>
         </div>
         <div class="mb-card-metric"><span data-count-key="memActive" data-count-to="${cog.activeItems || 0}">${fmtNum(cog.activeItems || 0)}</span><small>条</small></div>
         <div class="mb-prog-track"><div class="mb-prog-fill gold" style="width:${memRatio}%"></div></div>
-        <div class="mb-card-sub">${esc(memSubText)}</div>
+        <div class="mb-card-sub" title="${esc(memSubText)}">${esc(memSubText)}</div>
       </div>
 
       <div class="mb-card" data-open-page="projects">
         <div class="mb-card-head">
-          <span class="mb-card-title"><i class="dot live" style="background:var(--blue)"></i>项目同步</span>
+          <span class="mb-card-title"><i class="dot live" style="background:var(--blue)"></i>共享工程</span>
           <span class="mb-tag ${remoteProjects.length ? "warn" : "ok"}">${remoteProjects.length ? `${remoteProjects.length} 待绑定` : "已对齐"}</span>
         </div>
         <div class="mb-card-metric"><span data-count-key="projBound" data-count-to="${boundProjects.length}" data-count-fmt="raw">${boundProjects.length}</span><small>/${totalProj} 项目</small></div>
         <div class="mb-prog-track"><div class="mb-prog-fill blue" style="width:${boundPct}%"></div></div>
-        <div class="mb-card-sub">${remoteProjects.length ? `有 ${remoteProjects.length} 个跨端共享项目待绑定` : `${boundProjects.reduce((s, p) => s + (p.fileCount || 0), 0)} 个工作区文件已对齐`}</div>
-      </div>
-
-      <div class="mb-card" data-action="tailscale-scan">
-        <div class="mb-card-head">
-          <span class="mb-card-title"><i class="dot live" style="background:var(--accent)"></i>内网穿透</span>
-          <span class="mb-tag ${tsTagClass}">${tsTagText}</span>
-        </div>
-        <div class="mb-card-metric">${tsMetric}</div>
-        <svg class="mb-spark-svg" viewBox="0 0 160 22" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="mbTsFill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.2"/>
-              <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
-            </linearGradient>
-          </defs>
-          <path d="M 2 16 C 28 16, 46 13, 72 10 C 96 7, 114 6, 158 11 L 158 22 L 2 22 Z" fill="url(#mbTsFill)"/>
-          <path d="M 2 17 C 34 16, 62 14, 96 12 C 122 11, 140 13, 158 14" fill="none" stroke="rgba(115,189,245,0.32)" stroke-width="1.2" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-          <path d="M 2 16 C 28 16, 46 13, 72 10 C 96 7, 114 6, 158 11" fill="none" stroke="rgba(183,234,212,0.34)" stroke-width="1.5" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-          <path class="mb-spark-flow mb-spark-accent" style="--spark-dur:4.2s" pathLength="100" d="M 2 16 C 28 16, 46 13, 72 10 C 96 7, 114 6, 158 11" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-        </svg>
-        <div class="mb-card-sub">${esc(tsSub)}</div>
-      </div>
-
-      <div class="mb-card" data-open-page="projects">
-        <div class="mb-card-head">
-          <span class="mb-card-title"><i class="dot live" style="background:var(--success)"></i>Skills 同步</span>
-          <span class="mb-tag ${skTagClass}">${skTagText}</span>
-        </div>
-        <div class="mb-card-metric"><span data-count-key="skCount" data-count-to="${sk.uniqueSkills ?? 0}">${sk.uniqueSkills ?? 0}</span><small>项</small></div>
-        <div class="mb-seg-actions">
-          <button type="button" class="mb-seg-btn active" data-action="sync-skills">对齐</button>
-          <button type="button" class="mb-seg-btn ${sk.conflicts > 0 ? "warn" : ""}" data-action="resolve-conflicts">${sk.conflicts > 0 ? `解冲突` : "无冲突"}</button>
-          <button type="button" class="mb-seg-btn" data-action="install-mem-skill">部署</button>
-        </div>
+        <div class="mb-card-sub">${remoteProjects.length ? `有 ${remoteProjects.length} 个跨端共享项目待绑定` : `${fmtNum(totalFiles)} 个工作区文件已对齐`}</div>
       </div>
     `);
 
-    // Wide Ring Card (Agent 技能 + 对齐度 + 网络状态)
+    // Full-Width Agent Skills & 3-Ring Card + Spacious 3-Button Action Strip
     const agentPct = ms.totalCount ? Math.round(((ms.installedCount || 0) / ms.totalCount) * 100) : 100;
     const skillsAlignedPct = sk.conflicts > 0 ? Math.max(20, 100 - sk.conflicts * 15) : sk.missingLinks > 0 ? 80 : 100;
     const netPct = ts.online ? 100 : net.online ? 85 : 50;
+    const skTagClass = sk.conflicts > 0 ? "warn" : sk.missingLinks > 0 ? "blue" : "ok";
+    const skStatusLabel = sk.conflicts > 0 ? `冲突 ${sk.conflicts}` : sk.missingLinks > 0 ? `待齐 ${sk.missingLinks}` : `${sk.uniqueSkills ?? 0} 项已对齐`;
+
     patchHtml(mbRingsCard, `
       <div class="mb-card-head">
-        <span class="mb-card-title"><i class="dot live" style="background:var(--success)"></i>跨 Agent 检索技能 · qlex-memory</span>
-        <span class="mb-tag ${agentPct === 100 ? "ok" : "warn"}">部署 ${ms.installedCount || 0}/${ms.totalCount || 9}</span>
+        <span class="mb-card-title"><i class="dot live" style="background:var(--success)"></i>Agent Skills 与检索覆盖 · qlex-memory</span>
+        <span class="mb-tag ${skTagClass}">${esc(skStatusLabel)}</span>
       </div>
       <div class="mb-rings-body">
         <div class="mb-rings-info">
-          <div class="mb-card-metric"><span data-count-key="agentPct" data-count-to="${agentPct}" data-count-suffix="%" data-count-fmt="raw">${agentPct}%</span><small style="margin-left:5px">${ms.installedCount || 0} 工具就绪</small></div>
+          <div class="mb-card-metric"><span data-count-key="agentPct" data-count-to="${agentPct}" data-count-suffix="%" data-count-fmt="raw">${agentPct}%</span><small style="margin-left:5px">${ms.installedCount || 0}/${ms.totalCount || 9} 工具就绪 · ${sk.uniqueSkills ?? 0} 技能</small></div>
           <div class="mb-card-sub" title="Codex · Claude · Hermes · Antigravity · DSH · WorkBuddy · ZCode · T3 Code">Codex · Claude · Hermes · WorkBuddy · ZCode · T3</div>
         </div>
         <div class="mb-rings-group">
@@ -490,9 +454,14 @@ function render() {
           ${ringSvg(netPct, "穿透", ts.online ? "" : "blue")}
         </div>
       </div>
+      <div class="mb-skills-strip">
+        <button type="button" class="mb-seg-btn active" data-action="sync-skills">⟳ 对齐 Skills</button>
+        <button type="button" class="mb-seg-btn ${sk.conflicts > 0 ? "warn" : ""}" data-action="resolve-conflicts">${sk.conflicts > 0 ? `解冲突 (${sk.conflicts})` : "✓ 无冲突"}</button>
+        <button type="button" class="mb-seg-btn" data-action="install-mem-skill">⚡ 部署技能</button>
+      </div>
     `);
 
-    // Active Projects & Remote Shared Projects / Peers Table
+    // Compact Active Projects & Nodes Table (up to 4 items)
     const rows = [
         ...remoteProjects.slice(0, 2).map(rp => ({
             name: rp.name,
@@ -527,7 +496,7 @@ function render() {
         <span>状态</span>
         <span>操作</span>
       </div>
-      ${rows.length ? rows.slice(0, 5).map(r => `
+      ${rows.length ? rows.slice(0, 4).map(r => `
         <div class="mb-table-row" data-row-action="${esc(r.action)}">
           <span class="mb-table-name">${esc(r.name)}</span>
           <span class="mb-table-col ${r.col1Cls}">${esc(r.col1)}</span>
@@ -536,14 +505,14 @@ function render() {
       `).join("") : `<div class="mb-card-sub" data-open-page="projects" style="padding:3px 0;cursor:pointer">暂未登记跨端项目，点击此处前往添加工作区 ↗</div>`}
     `);
 
-    // Footer Quick Actions + 3 Summary KPIs
+    // Clean Footer Strip (Zero Duplicate KPIs)
     const updNotice = updPhase === "ready"
         ? `⚡ 新版本 v${updVer} 已就绪`
         : updPhase === "downloading"
             ? `↓ 正在下载 v${updVer} (${updPct}%)`
             : updPhase === "available"
                 ? `✦ 发现新版本 v${updVer}`
-                : `记忆归档 · ${counts.daily}日/${counts.weekly}周/${counts.monthly}月`;
+                : `归档 · 日${counts.daily} / 周${counts.weekly} / 月${counts.monthly}`;
 
     patchHtml(mbFooterCard, `
       <div class="mb-footer-top">
@@ -551,20 +520,6 @@ function render() {
         <div class="mb-footer-actions">
           <button type="button" class="mb-link-btn" data-action="compress-memory">⚡ 压缩记忆</button>
           <button type="button" class="mb-link-btn" data-action="open-memory-dir">目录 ↗</button>
-        </div>
-      </div>
-      <div class="mb-footer-kpis">
-        <div class="mb-kpi" data-open-page="memory">
-          <strong data-count-key="kpiMem" data-count-to="${cog.activeItems || 0}">${fmtNum(cog.activeItems || 0)}</strong>
-          <span>活跃记忆</span>
-        </div>
-        <div class="mb-kpi" data-open-page="projects">
-          <strong data-count-key="kpiSk" data-count-to="${sk.uniqueSkills || 0}">${fmtNum(sk.uniqueSkills || 0)}</strong>
-          <span>本机技能</span>
-        </div>
-        <div class="mb-kpi" data-open-page="projects">
-          <strong data-count-key="kpiProj" data-count-to="${boundProjects.length}" data-count-fmt="raw">${boundProjects.length}</strong>
-          <span>同步项目</span>
         </div>
       </div>
     `);

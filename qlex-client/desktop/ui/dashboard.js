@@ -15,6 +15,7 @@ const dashTooltip = document.querySelector("#dashTooltip");
 const flatToggle = document.querySelector("#flatToggle");
 const refreshBtn = document.querySelector("#refreshBtn");
 const minBtn = document.querySelector("#minBtn");
+const maxBtn = document.querySelector("#maxBtn");
 const closeBtn = document.querySelector("#closeBtn");
 
 const SOURCE_NAMES = {
@@ -31,6 +32,17 @@ const SOURCE_NAMES = {
 let state = null;
 let tab = new URLSearchParams(location.search).get("tab") === "trends" ? "trends" : "activity";
 let days = 7;
+let dashFullscreen = false;
+
+function syncDashMaxUi(maximized) {
+    const isMax = Boolean(maximized);
+    document.documentElement.classList.toggle("is-window-maximized", isMax);
+    if (maxBtn) {
+        maxBtn.title = isMax ? "还原" : "最大化";
+        maxBtn.setAttribute("aria-label", isMax ? "还原" : "最大化");
+        maxBtn.classList.toggle("is-maximized", isMax);
+    }
+}
 
 const fmtNum = (v) => v == null ? "—" : new Intl.NumberFormat("zh-CN").format(v);
 const fmtCompact = (v) => v == null ? "—" : new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(v);
@@ -228,11 +240,35 @@ refreshBtn.addEventListener("click", async () => {
     render();
 });
 minBtn.addEventListener("click", () => void window.qlex.minimizeWindow());
+maxBtn?.addEventListener("click", async () => {
+    if (typeof window.qlex.maximizeWindow === "function") {
+        const res = await window.qlex.maximizeWindow();
+        if (res && typeof res.maximized === "boolean") {
+            syncDashMaxUi(res.maximized);
+        } else if (typeof window.qlex.isMaximizedWindow === "function") {
+            const st = await window.qlex.isMaximizedWindow();
+            syncDashMaxUi(typeof st === "boolean" ? st : st?.maximized);
+        }
+    } else if (typeof window.qlex.setWindowFullscreen === "function") {
+        dashFullscreen = !dashFullscreen;
+        const res = await window.qlex.setWindowFullscreen(dashFullscreen);
+        if (res && typeof res.fullscreen === "boolean") dashFullscreen = res.fullscreen;
+        document.documentElement.classList.toggle("is-window-fullscreen", dashFullscreen);
+        syncDashMaxUi(dashFullscreen);
+    }
+});
 closeBtn.addEventListener("click", () => void window.qlex.closeWindow());
 
 window.qlex.onNativeMaterial?.((mat) => {
     if (state) state.nativeMaterial = mat;
     window.QlexTheme.applyNativeMaterial(mat);
+});
+window.qlex.onMaximizeChanged?.((info) => {
+    syncDashMaxUi(typeof info === "boolean" ? info : info?.maximized);
+});
+window.qlex.onFullscreenChanged?.((info) => {
+    dashFullscreen = Boolean(info?.fullscreen);
+    document.documentElement.classList.toggle("is-window-fullscreen", dashFullscreen);
 });
 window.qlex.onStateChanged?.((next) => { state = next; render(); });
 window.qlex.onDashboardTab?.((nextTab) => { tab = nextTab === "trends" ? "trends" : "activity"; render(); });
@@ -242,5 +278,9 @@ window.addEventListener("resize", render);
     state = await window.qlex.getState();
     const mat = await window.qlex.getNativeMaterial();
     if (mat) state.nativeMaterial = mat;
+    if (typeof window.qlex.isMaximizedWindow === "function") {
+        const maxState = await window.qlex.isMaximizedWindow().catch(() => null);
+        if (maxState != null) syncDashMaxUi(typeof maxState === "boolean" ? maxState : maxState?.maximized);
+    }
     render();
 })();
