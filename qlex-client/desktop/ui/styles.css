@@ -139,6 +139,11 @@ html.platform-win32 body {
   border-radius: 8px;
   background: transparent;
 }
+html.platform-win32.runtime-electron,
+html.platform-win32.runtime-electron body {
+  border-radius: 0;
+  background: rgb(var(--glass-rgb));
+}
 html.platform-win32 .shell {
   border-radius: 8px;
   clip-path: inset(0 round 8px);
@@ -151,6 +156,20 @@ html.platform-win32 .shell {
     radial-gradient(ellipse 52% 44% at 22% 84%, rgba(var(--accent-rgb), 0.08), transparent 70%),
     var(--glass);
   border: 1px solid rgba(var(--line-rgb), 0.16);
+}
+html.platform-win32.runtime-electron .shell {
+  border-radius: 0;
+  clip-path: none;
+  box-shadow: none;
+}
+html.platform-win32.is-window-maximized,
+html.platform-win32.is-window-maximized body,
+html.platform-win32.is-window-maximized .shell,
+html.platform-win32.is-window-fullscreen,
+html.platform-win32.is-window-fullscreen body,
+html.platform-win32.is-window-fullscreen .shell {
+  border-radius: 0;
+  clip-path: none;
 }
 html.platform-win32.win-backdrop-acrylic .shell {
   -webkit-backdrop-filter: blur(36px) saturate(148%);
@@ -252,8 +271,7 @@ html.platform-win32 ::-webkit-scrollbar-thumb:hover {
 .tl-dot.min::after { content: "−"; transform: translateY(-0.5px); }
 .tl-dot.pin::after { content: "•"; }
 .tl-dot .win-glyph { display: none; }
-#maxButton,
-html.platform-darwin #maxButton { display: none; }
+html:not(.platform-win32) #maxButton { display: none; }
 .traffic-lights:hover .tl-dot { color: rgba(15, 20, 28, 0.72); }
 .tl-dot.close { background: #ff5f57; }
 .tl-dot.min { background: #febc2e; }
@@ -274,20 +292,42 @@ html.platform-darwin #maxButton { display: none; }
 /* Windows 11 Top-Right Fluent Caption Controls & Brand Emblem */
 html.platform-win32 .topbar {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
-  padding: 0 8px 0 14px;
+  grid-template-rows: 46px;
+  padding: 0 6px 0 14px;
   gap: 10px;
+  overflow: hidden;
   background: linear-gradient(180deg, rgba(var(--overlay-rgb), 0.035), rgba(var(--overlay-rgb), 0.01));
 }
 html.platform-win32 .topbar-left { display: contents; }
-html.platform-win32 .brand-cluster { grid-column: 1; justify-self: start; gap: 8px; }
-html.platform-win32 .topbar-center { grid-column: 2; justify-self: center; }
-html.platform-win32 .topbar-right { grid-column: 3; justify-self: end; }
+html.platform-win32 .brand-cluster {
+  grid-row: 1;
+  grid-column: 1;
+  justify-self: start;
+  align-self: center;
+  gap: 8px;
+  -webkit-app-region: drag;
+}
+html.platform-win32 .topbar-center {
+  grid-row: 1;
+  grid-column: 2;
+  justify-self: center;
+  align-self: center;
+  -webkit-app-region: drag;
+}
+html.platform-win32 .topbar-right {
+  grid-row: 1;
+  grid-column: 3;
+  justify-self: end;
+  align-self: center;
+}
 html.platform-win32 .traffic-lights {
+  grid-row: 1;
   grid-column: 4;
   justify-self: end;
+  align-self: center;
   gap: 2px;
   padding-right: 0;
-  padding-left: 4px;
+  padding-left: 6px;
 }
 html.platform-win32 .win-brand-logo {
   display: block;
@@ -328,6 +368,7 @@ html.platform-win32 .tl-dot .win-glyph {
 }
 html.platform-win32 .tl-dot.pin { order: 1; }
 html.platform-win32 .tl-dot.min { order: 2; }
+html.platform-win32 #maxButton,
 html.platform-win32 .tl-dot.max { order: 3; display: inline-grid; }
 html.platform-win32 .tl-dot.close { order: 4; }
 html.platform-win32 .tl-dot .win-glyph-restore { display: none; }

@@ -39,7 +39,7 @@ const { createTailscaleManager } = require("./tailscale");
 const { createUpdater } = require("./updater");
 
 const pkgVersion = (() => {
-    try { return require("../../package.json").version; } catch { return "0.5.0"; }
+    try { return require("../../package.json").version; } catch { return "0.5.1"; }
 })();
 
 function parseArg(flag, fallback = "") {

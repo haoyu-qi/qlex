@@ -21,7 +21,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qlex-bridge-test-"));
 
 function runBridgeTest() {
     return new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [daemonPath, "--data-dir", tmpDir, "--version", "0.5.0"], {
+        const child = spawn(process.execPath, [daemonPath, "--data-dir", tmpDir, "--version", "0.5.1"], {
             stdio: ["pipe", "pipe", "pipe"],
         });
 
@@ -72,7 +72,7 @@ function runBridgeTest() {
 
             const initial = await call("qlex:state");
             assert.equal(initial.runtime, "tauri");
-            assert.equal(initial.version, "0.5.0");
+            assert.equal(initial.version, "0.5.1");
             assert.equal(initial.appearance.winBackdrop, "mica");
 
             const updated = await call("qlex:update-appearance", { winBackdrop: "acrylic", themePreset: "porcelain" });

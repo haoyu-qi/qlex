@@ -63,12 +63,15 @@
     function applyPlatformClasses(platform, rootEl = document.documentElement, bodyEl = document.body) {
         const isWin = detectIsWindows(platform);
         const isMac = platform ? platform === "darwin" : (typeof navigator !== "undefined" && /mac/i.test(navigator.userAgent || ""));
+        const isTauri = typeof window !== "undefined" && Boolean(window.__TAURI__ || window.__TAURI_INTERNALS__);
         for (const node of [rootEl, bodyEl]) {
             if (!node) continue;
             node.classList.toggle("platform-win32", isWin);
             node.classList.toggle("platform-darwin", isMac);
+            node.classList.toggle("runtime-tauri", isTauri);
+            node.classList.toggle("runtime-electron", !isTauri);
         }
-        return { isWin, isMac };
+        return { isWin, isMac, isTauri };
     }
 
     if (typeof document !== "undefined") {
@@ -77,7 +80,7 @@
 
     function applyAppearance(appearance = {}, rootEl = document.documentElement, bodyEl = document.body, platform) {
         const preset = PRESETS[appearance.themePreset] || PRESETS.default;
-        const { isWin } = applyPlatformClasses(platform, rootEl, bodyEl);
+        const { isWin, isTauri } = applyPlatformClasses(platform, rootEl, bodyEl);
         const resolvedPlatform = platform || (isWin ? "win32" : "darwin");
         const rawOpacity = glassRendering
             ? glassRendering.renderedGlassOpacity(appearance, { platform: resolvedPlatform })
@@ -85,7 +88,8 @@
         const winBackdrop = ["mica", "acrylic", "solid"].includes(appearance.winBackdrop)
             ? appearance.winBackdrop
             : "mica";
-        const winTranslucent = isWin && appearance.systemGlass !== false && winBackdrop !== "solid";
+        // Only Tauri's transparent WebView exposes DWM Mica/Acrylic; Electron on Windows uses an opaque DWM HWND.
+        const winTranslucent = isWin && isTauri && appearance.systemGlass !== false && winBackdrop !== "solid";
         const opacity = isWin
             ? (winTranslucent
                 ? (winBackdrop === "acrylic" ? Math.max(0.68, rawOpacity * 0.88) : Math.max(0.78, rawOpacity))
