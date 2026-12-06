@@ -52,3 +52,7 @@ generated_images/
 qlex-client/node_modules/
 qlex-client/desktop/bin/
 qlex-client/promo-video/
+qlex-client/src-tauri/target/
+qlex-client/src-tauri/gen/
+qlex-client/desktop/ui/dist/
+qlex-client/dist-ui/

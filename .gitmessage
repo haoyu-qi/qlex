@@ -1,0 +1,8 @@
+# <type>(<scope>): <subject>
+#
+# type: feat | fix | refactor | docs | test | ci | chore
+# scope: tauri | rust | ui | menubar | win32 | bridge | memory | prd | git
+#
+# [Body: 简述变更动机与实现要点]
+#
+# [Footer: Refs / Breaking Changes]
