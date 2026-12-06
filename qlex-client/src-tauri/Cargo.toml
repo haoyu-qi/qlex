@@ -1,6 +1,6 @@
 [package]
 name = "qlex-desktop"
-version = "0.4.9"
+version = "0.5.0"
 description = "QLEX desktop workspace — Rust/Tauri v2 shell for cross-device Memory Sync, Project Sync, Tailscale NAT traversal & Agent Skills"
 authors = ["QLEX"]
 edition = "2021"

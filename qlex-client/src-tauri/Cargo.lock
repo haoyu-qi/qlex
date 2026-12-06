@@ -2798,7 +2798,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qlex-desktop"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "dirs 6.0.0",
