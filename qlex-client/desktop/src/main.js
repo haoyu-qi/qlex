@@ -58,7 +58,7 @@ const trayLogo = (0, node_path_1.join)(electron_1.app.getAppPath(), "docs/assets
 const trayFramesDir = (0, node_path_1.join)(electron_1.app.getAppPath(), "docs/assets/brand/tray-frames");
 
 const DEFAULT_WINDOW = { width: 1080, height: 720 };
-const MENUBAR_POPOVER = { width: 352, height: 746 };
+const MENUBAR_POPOVER = { width: 368, height: 568 };
 const WINDOW_LIMITS = { minWidth: 880, minHeight: 620 };
 const MAX_RESTORED_BOUNDS = { width: 2200, height: 1500 };
 const LIQUID_GLASS_SUPPORTED = process.platform === "darwin" && Number.parseInt(node_os_1.release(), 10) >= 25;
@@ -122,6 +122,7 @@ function notifyFullscreenState(target = window) {
     syncNativeMaterialVisibility(target, nativeMaterialOptions(store?.snapshot().appearance, false, target));
     if (!target.webContents.isLoadingMainFrame()) {
         target.webContents.send("qlex:fullscreen-changed", { fullscreen });
+        target.webContents.send("qlex:maximize-changed", { maximized: target.isMaximized() });
     }
     return fullscreen;
 }
@@ -1004,6 +1005,17 @@ function registerHandlers() {
             const target = event.sender === dashboardWindow?.webContents ? dashboardWindow : window;
             target?.minimize();
         },
+        "qlex:window-maximize": (_value, event) => {
+            const target = event.sender === dashboardWindow?.webContents ? dashboardWindow : window;
+            if (!target || target.isDestroyed()) return { maximized: false };
+            if (target.isMaximized()) target.unmaximize();
+            else target.maximize();
+            return { maximized: target.isMaximized() };
+        },
+        "qlex:window-is-maximized": (_value, event) => {
+            const target = event.sender === dashboardWindow?.webContents ? dashboardWindow : window;
+            return { maximized: Boolean(target && !target.isDestroyed() && target.isMaximized()) };
+        },
         "qlex:window-close": (_value, event) => {
             const target = event.sender === dashboardWindow?.webContents ? dashboardWindow : window;
             target?.close();
@@ -1029,7 +1041,7 @@ function registerHandlers() {
         },
         "qlex:resize-menubar-popover": (height) => {
             if (menubarWindow && !menubarWindow.isDestroyed()) {
-                const clamped = Math.max(520, Math.min(860, Math.ceil(Number(height) || MENUBAR_POPOVER.height)));
+                const clamped = Math.max(420, Math.min(820, Math.ceil(Number(height) || MENUBAR_POPOVER.height)));
                 if (Math.abs(clamped - lastMenubarHeight) >= 2) {
                     positionMenubarPopover(menubarWindow, clamped);
                 }

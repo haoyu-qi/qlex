@@ -16,8 +16,11 @@ electron_1.contextBridge.exposeInMainWorld("qlex", {
     getNativeMaterial: () => electron_1.ipcRenderer.invoke("qlex:native-material"),
     onNativeMaterial: (fn) => electron_1.ipcRenderer.on("appearance:nativeMaterial", (_, state) => fn(state)),
 
-    // Window controls (frameless native glass chrome)
+    // Window controls (frameless native glass chrome & Win11 caption controls)
     minimizeWindow: () => electron_1.ipcRenderer.invoke("qlex:window-minimize"),
+    maximizeWindow: () => electron_1.ipcRenderer.invoke("qlex:window-maximize"),
+    isMaximizedWindow: () => electron_1.ipcRenderer.invoke("qlex:window-is-maximized"),
+    onMaximizeChanged: (fn) => electron_1.ipcRenderer.on("qlex:maximize-changed", (_, info) => fn(info)),
     closeWindow: () => electron_1.ipcRenderer.invoke("qlex:window-close"),
     togglePinWindow: () => electron_1.ipcRenderer.invoke("qlex:window-toggle-pin"),
     setWindowFullscreen: (fullscreen) => electron_1.ipcRenderer.invoke("qlex:window-set-fullscreen", Boolean(fullscreen)),

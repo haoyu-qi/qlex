@@ -26,6 +26,7 @@ const DEFAULT_APPEARANCE = Object.freeze({
     themePreset: "default",
     systemGlass: true,
     macBackdrop: "vibrancy",
+    winBackdrop: "mica",
     glassOpacity: 68,
     macGlassTint: 0,
     macClearGlassTint: 35,
@@ -42,6 +43,7 @@ const DEFAULT_SKILL_SYNC_POLICY = Object.freeze({
 const SKILL_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}$/;
 const VALID_THEMES = new Set(["default", "obsidian", "porcelain"]);
 const VALID_BACKDROPS = new Set(["vibrancy", "liquid-glass", "liquid-glass-clear"]);
+const VALID_WIN_BACKDROPS = new Set(["mica", "acrylic", "solid"]);
 const VALID_DOCK_MODES = new Set(["autoHide", "always"]);
 const VALID_UPDATE_CHANNELS = new Set(["beta", "stable"]);
 
@@ -56,6 +58,7 @@ function normalizeAppearance(raw) {
         themePreset: VALID_THEMES.has(input.themePreset) ? input.themePreset : DEFAULT_APPEARANCE.themePreset,
         systemGlass: typeof input.systemGlass === "boolean" ? input.systemGlass : DEFAULT_APPEARANCE.systemGlass,
         macBackdrop: VALID_BACKDROPS.has(input.macBackdrop) ? input.macBackdrop : DEFAULT_APPEARANCE.macBackdrop,
+        winBackdrop: VALID_WIN_BACKDROPS.has(input.winBackdrop) ? input.winBackdrop : DEFAULT_APPEARANCE.winBackdrop,
         glassOpacity: clamp(input.glassOpacity, 15, 100, DEFAULT_APPEARANCE.glassOpacity),
         macGlassTint: clamp(input.macGlassTint, 0, 100, DEFAULT_APPEARANCE.macGlassTint),
         macClearGlassTint: clamp(input.macClearGlassTint, 0, 100, DEFAULT_APPEARANCE.macClearGlassTint),

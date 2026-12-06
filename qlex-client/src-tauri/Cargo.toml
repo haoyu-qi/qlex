@@ -1,0 +1,25 @@
+[package]
+name = "qlex-desktop"
+version = "0.4.9"
+description = "QLEX desktop workspace — Rust/Tauri v2 shell for cross-device Memory Sync, Project Sync, Tailscale NAT traversal & Agent Skills"
+authors = ["QLEX"]
+edition = "2021"
+
+[lib]
+name = "qlex_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+arboard = "3"
+dirs = "6"
+open = "5"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+window-vibrancy = "0.6"
