@@ -1,0 +1,52 @@
+name: build-tauri-rust
+
+on:
+  push:
+    branches:
+      - main
+      - feat/rust-client-v1
+    paths:
+      - 'qlex-client/src-tauri/**'
+      - 'qlex-client/desktop/ui/**'
+      - 'qlex-client/desktop/src/bridge-daemon.js'
+      - 'qlex-client/scripts/prepare-tauri-dist.mjs'
+      - '.github/workflows/build-tauri.yml'
+  pull_request:
+    paths:
+      - 'qlex-client/src-tauri/**'
+      - 'qlex-client/desktop/ui/**'
+      - 'qlex-client/desktop/src/bridge-daemon.js'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: qlex-client/src-tauri
+
+      - name: Prepare Tauri frontend dist
+        working-directory: qlex-client
+        run: node scripts/prepare-tauri-dist.mjs
+
+      - name: Run Rust clippy & cargo test
+        working-directory: qlex-client/src-tauri
+        run: |
+          cargo check --all-targets
+          cargo test
