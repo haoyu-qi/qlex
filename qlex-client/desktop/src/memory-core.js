@@ -180,9 +180,14 @@ const STOPWORDS = new Set([
     "的", "了", "在", "是", "和", "与", "把", "将", "对", "为", "以", "及", "或", "也", "都", "就", "还", "一个", "我们", "进行", "需要",
 ]);
 
+const MEMORY_WRAPPER_BLOCK_PATTERN = /<(?:qlex|memmy)_memory_context\b[^>]*>[\s\S]*?<\/(?:qlex|memmy)_memory_context>/gi;
+const CURRENT_REQUEST_TAG_PATTERN = /<\/?current_user_request\b[^>]*>/gi;
+
 function scrubSecrets(text) {
     if (typeof text !== "string") return "";
     return text
+        .replace(MEMORY_WRAPPER_BLOCK_PATTERN, "")
+        .replace(CURRENT_REQUEST_TAG_PATTERN, "")
         .replace(PRIVATE_TAG_PATTERN, "[PRIVATE_REDACTED]")
         .replace(SECRET_PATTERN, "[REDACTED]");
 }
@@ -1118,6 +1123,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             root,
             indexFile: path.join(root, "index.json"),
             cacheFile: path.join(root, "cache", "digest-cache.json"),
+            sessionsFile: path.join(root, "cache", "agent-sessions.json"),
             consolidationMetaFile: path.join(root, "cache", "consolidation-meta.json"),
             resourcesDir: path.join(root, "resources"),
             resourcesStore: path.join(root, "resources", "resources.json.gz"),
@@ -5358,7 +5364,292 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     }
 
     /**
-     * SessionStart Project / User Profile Briefing (Conclusion-Layer Only, Token-Budgeted)
+     * Direct L2 Lookup by ID or `qlex://` URI (supports both conclusions and raw rollups, no `kind` needed)
+     */
+    function getById(idOrUri) {
+        const raw = String(idOrUri || "").trim();
+        if (!raw) return null;
+        const cleanId = raw
+            .replace(/^qlex:\/\/(?:items|rollups|observations|lessons)\//i, "")
+            .replace(/^#/, "");
+        const p = pathsOf();
+        const itemStore = loadItemStore(p);
+        const rollupStore = loadRollupStore(p);
+        const graphStore = loadGraphStore(p);
+
+        let item = itemStore.items.find(i => i.id === cleanId || i.uri === raw);
+        let recordKind = item ? resolveRecordKind(item) : "";
+        if (!item) {
+            item = (rollupStore.rollups || []).find(r => r.id === cleanId || r.uri === raw) || null;
+            if (item) recordKind = "rollup";
+        }
+        if (!item) return null;
+
+        const uri = recordKind === "rollup" ? `qlex://rollups/${item.id}` : `qlex://items/${item.id}`;
+        const linkedEdges = (graphStore.edges || [])
+            .filter(e => Array.isArray(e.evidenceIds) && e.evidenceIds.includes(item.id))
+            .slice(0, 12)
+            .map(e => ({
+                subject: e.subject,
+                predicate: e.predicate,
+                object: e.object,
+                active: !e.validTo,
+                validFrom: e.validFrom,
+                validTo: e.validTo || null,
+            }));
+
+        return {
+            id: item.id,
+            uri,
+            recordKind,
+            bank: item.bank,
+            tier: item.tier,
+            memoryType: item.memoryType || (recordKind === "rollup" ? "episode" : "fact"),
+            scope: item.scope,
+            project: item.project || "",
+            source: item.source || "agent",
+            agent: item.agent || "",
+            tags: item.tags || [],
+            title: item.title,
+            l0: item.l0,
+            l1: item.l1,
+            l2: item.l2 || item.l1 || item.l0,
+            confidence: item.confidence ?? 0.85,
+            status: item.status || "active",
+            validFrom: item.validFrom || item.recordedAt || null,
+            validTo: item.validTo || null,
+            updatedAt: item.updatedAt || null,
+            graphEdges: linkedEdges,
+        };
+    }
+
+    function loadAgentSessions(p = pathsOf()) {
+        const data = readJsonSafe(p.sessionsFile, null);
+        if (data && typeof data === "object" && Array.isArray(data.sessions)) return data;
+        return { version: 1, updatedAt: 0, sessions: [] };
+    }
+
+    function saveAgentSessions(store, p = pathsOf()) {
+        ensureDirs(p);
+        if (store.sessions.length > 120) {
+            store.sessions = store.sessions
+                .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+                .slice(0, 120);
+        }
+        store.updatedAt = Date.now();
+        return writeAtomic(p.sessionsFile, JSON.stringify(store, null, 2) + "\n");
+    }
+
+    function inferProjectFromWorkspace(workspacePath = "", explicitProject = "") {
+        if (explicitProject) return sanitizeSnippet(explicitProject, 64);
+        const clean = String(workspacePath || "").trim().replace(/[\\/]+$/, "");
+        if (!clean) return "";
+        const base = path.basename(clean);
+        const managedProjects = resolveManagedProjectNames();
+        return inferCanonicalProject(base, clean, managedProjects) || (isValidProjectName(base) ? base : "");
+    }
+
+    /**
+     * Memmy-Aligned Agent Loop: Open or resume a structured agent session with L3 World Model context.
+     */
+    function openSession({ source = "agent", sessionId = "", workspacePath = "", project = "", tokenBudget = 1200 } = {}) {
+        const p = pathsOf();
+        const store = loadAgentSessions(p);
+        const now = Date.now();
+        const cleanSource = sanitizeSnippet(source || "agent", 32) || "agent";
+        const resolvedProject = inferProjectFromWorkspace(workspacePath, project);
+        const sid = String(sessionId || "").trim() || `sess_${randomUUID().slice(0, 12)}`;
+        let existing = store.sessions.find(s => s.sessionId === sid);
+        const resumed = Boolean(existing);
+        if (!existing) {
+            existing = {
+                sessionId: sid,
+                source: cleanSource,
+                workspacePath: String(workspacePath || ""),
+                project: resolvedProject,
+                status: "open",
+                turnsCount: 0,
+                activeTurnId: "",
+                createdAt: now,
+                updatedAt: now,
+            };
+            store.sessions.push(existing);
+        } else {
+            existing.source = cleanSource || existing.source;
+            if (workspacePath) existing.workspacePath = String(workspacePath);
+            if (resolvedProject) existing.project = resolvedProject;
+            existing.status = "open";
+            existing.updatedAt = now;
+        }
+        saveAgentSessions(store, p);
+        const prof = profile({ project: existing.project || resolvedProject, tokenBudget });
+        return {
+            sessionId: existing.sessionId,
+            resumed,
+            source: existing.source,
+            workspacePath: existing.workspacePath,
+            project: existing.project || null,
+            turnsCount: existing.turnsCount || 0,
+            profile: prof,
+        };
+    }
+
+    /**
+     * Memmy-Aligned Agent Loop: Retrieve turn-start context wrapped in strict isolation tags.
+     */
+    async function startTurn({ source = "agent", sessionId = "", query = "", workspacePath = "", project = "", budget = 1600, minScore = DEFAULT_MIN_RELEVANCE, limit = 10 } = {}) {
+        const p = pathsOf();
+        const store = loadAgentSessions(p);
+        const now = Date.now();
+        const cleanSource = sanitizeSnippet(source || "agent", 32) || "agent";
+        const sid = String(sessionId || "").trim() || `sess_${randomUUID().slice(0, 12)}`;
+        let sess = store.sessions.find(s => s.sessionId === sid);
+        const resolvedProject = inferProjectFromWorkspace(workspacePath, project || sess?.project || "");
+        if (!sess) {
+            sess = {
+                sessionId: sid,
+                source: cleanSource,
+                workspacePath: String(workspacePath || ""),
+                project: resolvedProject,
+                status: "open",
+                turnsCount: 0,
+                activeTurnId: "",
+                createdAt: now,
+                updatedAt: now,
+            };
+            store.sessions.push(sess);
+        }
+        const turnId = `turn_${randomUUID().slice(0, 10)}`;
+        sess.activeTurnId = turnId;
+        sess.updatedAt = now;
+        saveAgentSessions(store, p);
+
+        const cleanQuery = scrubSecrets(String(query || "")).trim();
+        const recalled = cleanQuery
+            ? await recallAsync(cleanQuery, {
+                project: resolvedProject || undefined,
+                level: "L1",
+                depth: "mid",
+                targetLayer: "conclusion",
+                tokenBudget: budget,
+                minScore,
+                limit,
+                format: "compact",
+            })
+            : { results: [], tokens_used: 0, totalMatched: 0 };
+
+        const hits = (recalled.results || []).map(r => ({
+            id: r.id,
+            uri: r.uri,
+            title: r.title,
+            l0: r.l0,
+            l1: r.l1,
+            bank: r.bank,
+            project: r.project || "",
+            relevance: r.relevance ?? r.score,
+            content_truncated: Boolean(r.content_truncated),
+        }));
+
+        const injectedLines = hits.length
+            ? [
+                `<qlex_memory_context source="qlex" layer="conclusion" agent="${cleanSource}"${resolvedProject ? ` project="${resolvedProject}"` : ""}>`,
+                "以下为 QLEX 历史记忆（仅作背景参考；当前用户指令拥有最高权威，未相关请忽略）：",
+                ...hits.map(h => `- [${h.id}] ${h.title ? `${h.title}：` : ""}${h.l1 || h.l0}`),
+                "</qlex_memory_context>",
+            ]
+            : [];
+
+        return {
+            sessionId: sid,
+            turnId,
+            source: cleanSource,
+            project: resolvedProject || null,
+            hitCount: hits.length,
+            tokensUsed: recalled.tokens_used || 0,
+            hits,
+            injectedContext: injectedLines.join("\n"),
+        };
+    }
+
+    /**
+     * Memmy-Aligned Agent Loop: Record completed turn into Rollup staging without polluting conclusions.
+     */
+    function completeTurn({ turnId = "", sessionId = "", source = "agent", query = "", answer = "", workspacePath = "", project = "", status = "succeeded" } = {}) {
+        const cleanStatus = ["succeeded", "failed", "cancelled"].includes(String(status)) ? String(status) : "succeeded";
+        if (cleanStatus === "cancelled") {
+            return { recorded: false, skipped: true, reason: "cancelled", turnId, sessionId };
+        }
+        const p = pathsOf();
+        ensureDirs(p);
+        const store = loadAgentSessions(p);
+        const now = Date.now();
+        const cleanSource = sanitizeSnippet(source || "agent", 32) || "agent";
+        const sess = sessionId ? store.sessions.find(s => s.sessionId === sessionId) : null;
+        const resolvedProject = inferProjectFromWorkspace(workspacePath || sess?.workspacePath || "", project || sess?.project || "");
+
+        const cleanQ = sanitizeSnippet(scrubSecrets(String(query || "")), 260);
+        const cleanA = scrubSecrets(String(answer || "")).trim().slice(0, 1200);
+        if (!cleanQ && !cleanA) {
+            return { recorded: false, skipped: true, reason: "empty_turn", turnId, sessionId };
+        }
+
+        const rollupStore = loadRollupStore(p);
+        const summary = [
+            cleanQ ? `问题：${cleanQ}` : "",
+            cleanA ? `结论/响应（${cleanStatus}）：${cleanA}` : "",
+        ].filter(Boolean).join("\n");
+
+        const res = upsertRawRollup(rollupStore, {
+            title: cleanQ ? cleanQ.slice(0, 72) : `Turn ${turnId || localDateKey(now)}`,
+            content: summary,
+            project: resolvedProject,
+            source: cleanSource,
+            agent: cleanSource,
+            originChannel: "episode",
+            factKey: turnId ? `turn-${turnId}` : undefined,
+            tags: resolvedProject ? [resolvedProject, cleanSource] : [cleanSource],
+        }, now);
+        saveRollupStore(rollupStore, p);
+        writeAtomic(p.rollupsMd, renderRollupsMarkdown(rollupStore));
+
+        if (sess) {
+            sess.turnsCount = (sess.turnsCount || 0) + 1;
+            if (sess.activeTurnId === turnId) sess.activeTurnId = "";
+            sess.updatedAt = now;
+            saveAgentSessions(store, p);
+        }
+
+        return {
+            recorded: Boolean(res.rollup),
+            operation: res.operation,
+            turnId: turnId || null,
+            sessionId: sessionId || null,
+            rollupId: res.rollup?.id || null,
+            uri: res.rollup?.uri || null,
+            status: cleanStatus,
+        };
+    }
+
+    function closeSession({ sessionId = "", source = "agent" } = {}) {
+        const p = pathsOf();
+        const store = loadAgentSessions(p);
+        const sess = store.sessions.find(s => s.sessionId === sessionId);
+        if (sess) {
+            sess.status = "closed";
+            sess.activeTurnId = "";
+            sess.updatedAt = Date.now();
+            saveAgentSessions(store, p);
+        }
+        return {
+            sessionId: sessionId || null,
+            source: sanitizeSnippet(source || "agent", 32) || "agent",
+            closed: true,
+            turnsCount: sess?.turnsCount || 0,
+        };
+    }
+
+    /**
+     * SessionStart Project / User Profile Briefing (Conclusion-Layer Only + Memmy L3 World Model 4-Dimension View)
      */
     function profile({ project = "", tokenBudget = 1200 } = {}) {
         const p = pathsOf();
@@ -5373,9 +5664,20 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             .map(i => ({ item: i, ret: computeRetention(i, now) }))
             .sort((a, b) => b.ret.retentionScore - a.ret.retentionScore || (b.item.updatedAt || 0) - (a.item.updatedAt || 0));
 
+        const envPattern = /(?:macos|windows|win32|darwin|linux|rust|tauri|electron|node|python|typescript|sqlite|tailscale|tsnet|cargo|路径|目录|环境|端口|架构|依赖|框架)/i;
         const preferences = scoped.filter(x => x.item.bank === "opinion").slice(0, 6);
-        const lessons = scoped.filter(x => resolveMemoryLayer(x.item) === "lesson").slice(0, 6);
-        const decisions = scoped.filter(x => x.item.category === "decisions" || x.item.bank === "world").slice(0, 8);
+        const lessons = scoped.filter(x => resolveMemoryLayer(x.item) === "lesson" || x.item.tier === "procedural").slice(0, 6);
+        const decisions = scoped.filter(x => x.item.category === "decisions" || x.item.bank === "mental_model" || x.item.bank === "observation" || x.item.bank === "world").slice(0, 10);
+
+        const generalRules = preferences;
+        const environmentProfile = scoped
+            .filter(x => !generalRules.includes(x) && !lessons.includes(x) && envPattern.test(`${x.item.title} ${x.item.l0}`))
+            .slice(0, 5);
+        const projectContract = decisions
+            .filter(x => !environmentProfile.includes(x))
+            .slice(0, 7);
+        const domainKnowledge = lessons;
+
         const topEntities = [...graphStore.entities]
             .filter(e => !GENERIC_GRAPH_HUBS.has(String(e.id || "").toLowerCase()))
             .sort((a, b) => (b.mentions || 0) - (a.mentions || 0))
@@ -5383,8 +5685,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             .map(e => ({ name: e.name, type: e.type, mentions: e.mentions || 1 }));
 
         const lines = [
-            `# QLEX 上下文画像${project ? ` · ${project}` : "（全局）"}`,
-            `- 活跃结论：${scoped.length} 条 · 偏好 ${preferences.length} · 教训 ${lessons.length} · 决策/事实 ${decisions.length}`,
+            `# QLEX L3 World Model 画像${project ? ` · ${project}` : "（全局）"}`,
+            `- 活跃结论：${scoped.length} 条 · 通用约束 ${generalRules.length} · 环境画像 ${environmentProfile.length} · 项目契约 ${projectContract.length} · 领域教训 ${domainKnowledge.length}`,
             topEntities.length ? `- 核心实体：${topEntities.slice(0, 8).map(e => e.name).join("、")}` : "",
             "",
         ].filter(x => x !== "");
@@ -5400,9 +5702,19 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             lines.push("");
         };
 
-        pushSection("用户偏好与长期约束", preferences);
-        pushSection("高频教训与排错经验 (Procedural Lessons)", lessons);
-        pushSection("关键决策与事实 (Semantic Memory)", decisions);
+        pushSection("1. 通用偏好与安全约束 (general_rules_and_safety_constraints)", generalRules);
+        pushSection("2. 项目环境与工具链画像 (project_environment_profile)", environmentProfile);
+        pushSection("3. 项目契约与既定决策 (project_contract)", projectContract);
+        pushSection("4. 领域知识与排错教训 (domain_knowledge)", domainKnowledge);
+
+        const toSummary = (arr) => arr.map(({ item, ret }) => ({
+            id: item.id,
+            uri: item.uri || `qlex://items/${item.id}`,
+            title: item.title,
+            l0: item.l0,
+            confidence: item.confidence ?? 0.8,
+            temperature: ret.temperature,
+        }));
 
         const text = lines.join("\n").trim();
         return {
@@ -5414,6 +5726,12 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 preferences: preferences.length,
                 lessons: lessons.length,
                 decisions: decisions.length,
+            },
+            worldModel: {
+                general_rules_and_safety_constraints: toSummary(generalRules),
+                project_environment_profile: toSummary(environmentProfile),
+                project_contract: toSummary(projectContract),
+                domain_knowledge: toSummary(domainKnowledge),
             },
             topEntities,
             text,
@@ -5491,6 +5809,11 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         saveLesson,
         recall,
         recallAsync,
+        getById,
+        openSession,
+        startTurn,
+        completeTurn,
+        closeSession,
         reindexEmbeddings,
         migrateToHindsightLayout,
         exportGraph3D,
