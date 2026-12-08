@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/haoyu-qi/qlex/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.3.0--beta.6-b7ead4?style=flat-square&labelColor=111722" alt="Release" />
+    <img src="https://img.shields.io/badge/Download-Latest-b7ead4?style=flat-square&labelColor=111722" alt="下载最新版" />
   </a>
   <a href="https://github.com/haoyu-qi/qlex/releases">
     <img src="https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-73bdf5?style=flat-square&labelColor=111722" alt="Platform" />
@@ -196,14 +196,14 @@ flowchart LR
 
 ## 📦 下载与安装
 
-前往 **[GitHub Releases](https://github.com/haoyu-qi/qlex/releases/tag/v0.7.0-beta.6)** 下载最新预编译安装包（均附带 `SHA256SUMS.txt` 校验文件）：
+打开 **[最新版下载页](https://github.com/haoyu-qi/qlex/releases/latest)**，在 **Assets** 中按设备选择安装包。可用同页的 `SHA256SUMS.txt` 校验下载文件。
 
-| 平台 | 安装形态 | 说明与下载 |
+| 平台 | 安装形态 | 在 Assets 中选择 |
 | --- | --- | --- |
-| **macOS Apple Silicon** | `.pkg` 安装包（推荐） | [QLEX-0.3.0-beta.6-macOS-arm64.pkg](https://github.com/haoyu-qi/qlex/releases/download/v0.7.0-beta.6/QLEX-0.3.0-beta.6-macOS-arm64.pkg) · 自动安装至 `/Applications/QLEX.app` |
-| **macOS Apple Silicon** | `.zip` 便携压缩包 | [QLEX-0.3.0-beta.6-macOS-arm64.zip](https://github.com/haoyu-qi/qlex/releases/download/v0.7.0-beta.6/QLEX-0.3.0-beta.6-macOS-arm64.zip) · 解压即用 |
-| **Windows x64** | `Setup.exe` 安装向导（推荐） | [QLEX-0.3.0-beta.6-Windows-x64-Setup.exe](https://github.com/haoyu-qi/qlex/releases/download/v0.7.0-beta.6/QLEX-0.3.0-beta.6-Windows-x64-Setup.exe) · 支持自选路径、桌面与开始菜单快捷方式 |
-| **Windows x64** | `Portable.zip` 绿色便携版 | [QLEX-0.3.0-beta.6-Windows-x64-Portable.zip](https://github.com/haoyu-qi/qlex/releases/download/v0.7.0-beta.6/QLEX-0.3.0-beta.6-Windows-x64-Portable.zip) · 免安装解压运行 |
+| **macOS Apple Silicon** | `.pkg` 安装包（推荐） | 文件名以 `macOS-arm64.pkg` 结尾，安装至 `/Applications/QLEX.app` |
+| **macOS Apple Silicon** | `.zip` 便携压缩包 | 选择以 `macOS-arm64.zip` 结尾的标准版（不含 `Tauri`），解压即用 |
+| **Windows x64** | `Setup.exe` 安装向导（推荐） | 文件名以 `Windows-x64-Setup.exe` 结尾 |
+| **Windows x64** | `Portable.zip` 便携版 | 文件名以 `Windows-x64-Portable.zip` 结尾，解压即用 |
 
 > **提示**：更新通道支持在应用内「设置 → 检查更新」自由切换 **Beta 通道**（尝鲜最新功能）与 **Stable 通道**（稳定版）。
 
