@@ -53,6 +53,7 @@
         workbuddy: "#5eead4",
         zcode: "#f9a8d4",
         t3code: "#93c5fd",
+        orca: "#38bdf8",
     };
 
     function detectIsWindows(platform) {

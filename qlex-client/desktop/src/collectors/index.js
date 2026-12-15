@@ -4,11 +4,12 @@
  * QLEX Native Multi-Agent Log Collector (Zero-External-Dependency)
  *
  * Collects sessions, token usage, workspaces, quotas, and memory topics natively from:
- *  - Codex: ~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl + ~/.codex/history.jsonl
+ *  - Codex: ~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl(.zst) + ~/.codex/history.jsonl
  *  - Claude Code: ~/.claude/projects/<proj>/*.jsonl (incl. subagents) + ~/.claude/history.jsonl
- *  - Antigravity: ~/.t3/userdata/providers/antigravity/.../transcript.jsonl + ~/.gemini/antigravity/brain/**
+ *  - Antigravity: ~/.t3/userdata/providers/antigravity/.../transcript.jsonl + Orca agy-sessions + ~/.gemini/antigravity/brain/**
  *  - Hermes: ~/.hermes/state.db (and profiles/<p>/state.db) via read-only sqlite3
  *  - DSH (DeepSeek Harness): ~/.dsh/sessions/** /session*.jsonl(.zstd) + Desktop harness
+ *  - Orca: Application Support/orca/agent-session-domain.db + ai-vault/session-search.sqlite + agy-sessions
  */
 
 const fs = require("node:fs");
@@ -81,7 +82,7 @@ async function querySqliteReadOnly(dbPath, sql, { timeout = 8000, maxBuffer = 12
     }
     throw lastErr || new Error("SQLite reader unavailable");
 }
-const SOURCES = ["antigravity", "codex", "claude", "hermes", "dsh", "workbuddy", "zcode", "t3code"];
+const SOURCES = ["antigravity", "codex", "claude", "hermes", "dsh", "workbuddy", "zcode", "t3code", "orca"];
 const SOURCE_LABELS = {
     antigravity: "Antigravity",
     codex: "Codex",
@@ -91,6 +92,7 @@ const SOURCE_LABELS = {
     workbuddy: "WorkBuddy",
     zcode: "ZCode",
     t3code: "T3 Code",
+    orca: "Orca",
 };
 
 const SECRET_PATTERN = /(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{16,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s"',;]{6,}["']?)/gi;
@@ -160,15 +162,18 @@ function decodeClaudeProjectSlug(slug) {
     return fs.existsSync(candidate) ? candidate : "";
 }
 
-const NOISE_CRON_TITLE_RE = /^(?:每日工作日报|个人日报|个人周报|工作日报|邮件简报|周报汇总|月报汇总|定时任务|scheduled\s+task|daily\s+digest|daily\s+standup|morning\s+brief|evening\s+brief)/i;
+const NOISE_CRON_TITLE_RE = /^(?:每日工作日报|个人日报|个人周报|工作日报|邮件简报|周报汇总|月报汇总|定时任务|scheduled\s+task|daily\s+digest|daily\s+standup|morning\s+brief|evening\s+brief|look\s+around|tidy-?up)$/i;
 const NOISE_DATE_BADGE_RE = /(?:（\d{2}:\d{2}）|\(\d{2}:\d{2}\))?\s*[·•]\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}(?:\s+\d{2}:\d{2})?$/i;
-const NOISE_SYSTEM_RE = /^(?:<system-reminder>|<copilot-context>|<t3_code_instructions>|<context_summary>|<environment_context>|group\s+chat\s+system:|context\s+handoff|provider\s+context\s+handoff|current\s+runtime\s+context|describe\s+contents\s+of\s+attached\s+image|attached\s+image|\[historical\s+|\[image:|\[file:|\[attached\b|@file:|#\s*files\s+mentioned\s+by\s+the\s+user|#\s*agents\.md\s+instructions)/i;
+const NOISE_SYSTEM_RE = /^(?:<system-reminder>|<copilot-context>|<t3_code_instructions>|<context_summary>|<environment_context>|group\s+chat\s+system:|context\s+handoff|provider\s+context\s+handoff|current\s+runtime\s+context|describe\s+contents\s+of\s+attached\s+image|attached\s+image|\[historical\s+|\[image:|\[file:|\[attached\b|\[conversation\s+context\s+carried\s+over|\[orca:\s*some\s+saved\s+chat\s+messages|@file:|#\s*files\s+mentioned\s+by\s+the\s+user|#\s*agents\.md\s+instructions|look\s+around:\s*find\s+what\s+is\s+waiting|tidy-?up:\s*tidy\s+your\s+memory|orca:\s*you\s+were\s+just\s+created|<<<\s*chat:[0-9a-f-]+|base\s+directory\s+for\s+this\s+skill:|the\s+following\s+is\s+the\s+codex\s+agent\s+history|the\s+saved\s+chat\s+history\s+below\s+provides\s+context)/i;
 const NOISE_TRIVIAL_CMD_RE = /^(?:implement\s+the\s+plan\.?|continue\.?|ok\.?|yes\.?|done\.?|继续|好的|好的[，,。]?\s*好了告知我|收到|确认|修复|打包推送|打包|推送|授权好了|核对下|核对一下|看看|试一下|重新生成|开始吧|可以|可以的|没问题|好的谢谢|用飞书\s*cli\s*获取内容|梳理下项目[，,。]?\s*(?:并给出优化建议)?|feishu\s+whiteboard\s+designer)$/i;
 const NOISE_SOCIAL_SHARE_RE = /复制打开抖音|长按复制此条消息|打开小红书|打开哔哩哔哩/i;
+const ORCA_AUTOMATED_TITLE_RE = /^(?:look\s+around|tidy-?up)$/i;
+const ORCA_AUTOMATED_PROMPT_RE = /^(?:look\s+around:\s*find\s+what\s+is\s+waiting|tidy-?up:\s*tidy\s+your\s+memory|orca:\s*you\s+were\s+just\s+created\.|<<<\s*chat:[0-9a-f-]+)/i;
 const INVALID_PROJECT_NAMES = new Set([
     "documents", "desktop", "downloads", "home", "users", "user", "tmp", "temp", "var", "etc",
     "new-chat", "new_chat", "untitled", "workspace", "default", "agent", "agents", "brain",
     "logs", "sessions", "projects", "library", "applications", "qijingchun", "mac", "mini",
+    "orca", "bot", "bot-1", "bot-2", "bot-3", "bot-4", "group-bot", "ppt", "hermes", "hermes-1", "hermes-2",
 ]);
 
 function normalizeProjectName(raw) {
@@ -180,6 +185,29 @@ function normalizeProjectName(raw) {
     if (/^[a-z0-9._-]{1,2}$/i.test(name)) return "";
     if (/^\d{4}(?:[-_]\d{2}){0,2}$/.test(name)) return "";
     return name;
+}
+
+function normalizeWorkspaceProjectName(workspace) {
+    if (typeof workspace !== "string" || !workspace.trim()) return "";
+    const norm = workspace.replace(/\\/g, "/");
+    if (/(?:^|\/)\.orca\/bots(?:\/|$)/i.test(norm)) return "";
+    return normalizeProjectName(path.basename(workspace));
+}
+
+function isOrcaAutomatedTitle(title) {
+    return ORCA_AUTOMATED_TITLE_RE.test(String(title || "").trim());
+}
+
+function simplifyAtFileMentions(text) {
+    return String(text || "").replace(/@(?:\/|[A-Za-z]:\\)[^\s"'<>]+/g, token => {
+        const rawPath = token.slice(1);
+        const base = path.basename(rawPath);
+        try {
+            return decodeURIComponent(base) || base;
+        } catch {
+            return base;
+        }
+    });
 }
 
 function isNoiseTopicText(text, meta = {}) {
@@ -198,7 +226,7 @@ function isNoiseTopicText(text, meta = {}) {
 function extractRealUserText(raw) {
     if (typeof raw !== "string") return "";
     let s = raw;
-    // Strip T3 Code wrapper instructions & extract inner user_request if nested
+    // Strip T3 Code / Orca Antigravity wrapper instructions & extract inner user_request if nested
     const innerMatch = s.match(/<user_request>([\s\S]*?)<\/user_request>/);
     if (innerMatch) {
         s = innerMatch[1];
@@ -206,6 +234,18 @@ function extractRealUserText(raw) {
         const upperMatch = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
         if (upperMatch) s = upperMatch[1];
     }
+    // If Orca carried-over conversation context block is present, keep ONLY the trailing live user message
+    const carriedEndMatch = s.match(/\[End\s+of\s+prior\s+conversation\s+context\.[^\]]*\]\s*/i);
+    if (carriedEndMatch && /Conversation\s+context\s+carried\s+over/i.test(s.slice(0, carriedEndMatch.index))) {
+        s = s.slice(carriedEndMatch.index + carriedEndMatch[0].length);
+    }
+    // If Orca saved-chat-history context block is present, keep ONLY the trailing live user message
+    const savedHistoryEndMatch = s.match(/Use\s+the\s+current\s+user\s+message\s+for\s+instructions\.?\s*/i);
+    if (savedHistoryEndMatch && /The\s+saved\s+chat\s+history\s+below\s+provides\s+context/i.test(s.slice(0, savedHistoryEndMatch.index))) {
+        s = s.slice(savedHistoryEndMatch.index + savedHistoryEndMatch[0].length);
+    }
+    // Strip Orca injected data blocks: `[Orca: ...] <<< ... >>>`
+    s = s.replace(/\[Orca:[^\]]+\]\s*<<<[\s\S]*?>>>\s*/gi, "");
     // If T3 context handoff wrapper is present, take only the trailing "User message:" block
     const handoffIdx = s.lastIndexOf("\nUser message:\n");
     if (handoffIdx >= 0 && /Context handoff/i.test(s.slice(0, handoffIdx))) {
@@ -217,32 +257,41 @@ function extractRealUserText(raw) {
     s = s.replace(/<CONTEXT_SUMMARY>[\s\S]*$/gi, "");
     s = s.replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
     s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "");
+    s = s.replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "");
     s = s.replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gi, "");
     s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, "");
     s = s.replace(/<workspace_folders>[\s\S]*?<\/workspace_folders>/gi, "");
     s = s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "");
     s = s.replace(/<copilot-context>[\s\S]*?<\/copilot-context>/gi, "");
     s = s.replace(/<external_codex_[^>]*>[\s\S]*?<\/external_codex_[^>]*>/gi, "");
-    // Strip Orca bot orchestration preamble & Hermes IM gateway origin headers
+    // Strip Orca bot orchestration preambles, handoff envelopes & Hermes IM gateway origin headers
     s = s.replace(/\[Orca:\s*your\s+other\s+chats\s+active[\s\S]*?\]\s*/gi, "");
     s = s.replace(/\[Orca:\s*you\s+are\s+in\s+your\s+first\s+run[\s\S]*?(?:\n\n|$)/gi, "");
+    s = s.replace(/\[Orca:\s*some\s+saved\s+chat\s+messages[^\]]*\]\s*/gi, "");
+    s = s.replace(/^[─\-]{2,}\s*From:\s*ORCA_SESSION_ID:[^\n]*?[─\-]{2,}\s*(?:Subject:\s*)?/i, "");
     s = s.replace(/^Gateway\s+message\s+origin\s*\([^)]*\):\s*\{[^\n]*\}\s*/gim, "");
     s = s.replace(/\[PRIOR\s+CONTEXT[\s\S]*?\[END\s+OF\s+PRIOR\s+CONTEXT[^\]]*\]/gi, "");
     s = s.replace(/\[CONTEXT\s+COMPACTION[^\]]*\][\s\S]*$/gi, "");
-    s = s.replace(/\[Image:[^\]]*\]/gi, "");
+    s = s.replace(/\[Image(?:\s*#\d+|[^\]]*)\]/gi, "");
     s = s.replace(/\[File:[^\]]*\]/gi, "");
     s = s.replace(/\[Attached\s+image[^\]]*\]/gi, "");
     s = s.replace(/#\s*Files\s+mentioned\s+by\s+the\s+user:[\s\S]*$/gi, "");
-    if (/^#\s*AGENTS\.md instructions/i.test(s.trim())) return "";
-    return sanitizeTopic(s, 200);
+    const trimmed = s.trim();
+    if (!trimmed) return "";
+    if (/^#\s*AGENTS\.md instructions/i.test(trimmed)) return "";
+    if (ORCA_AUTOMATED_PROMPT_RE.test(trimmed)) return "";
+    if (/^(?:Base\s+directory\s+for\s+this\s+skill:|The\s+following\s+is\s+the\s+Codex\s+agent\s+history)/i.test(trimmed)) return "";
+    return sanitizeTopic(simplifyAtFileMentions(trimmed), 200);
 }
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
 
 function cleanAssistantOutput(raw, maxLen = 420) {
     if (typeof raw !== "string") return "";
+    if (/^\s*NO_REPLY\s*$/i.test(raw)) return "";
     let s = raw
         .replace(SECRET_PATTERN, "[REDACTED]")
+        .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, " ")
         .replace(/\[PRIOR\s+CONTEXT[\s\S]*?\[END\s+OF\s+PRIOR\s+CONTEXT[^\]]*\]/gi, " ")
         .replace(/\[CONTEXT\s+COMPACTION[^\]]*\][\s\S]*$/gi, " ")
         .replace(/```[\s\S]*?```/g, " ")
@@ -254,6 +303,7 @@ function cleanAssistantOutput(raw, maxLen = 420) {
         .replace(/[ \t]{2,}/g, " ")
         .replace(/^[`\s]+|[`\s]+$/g, "")
         .trim();
+    if (/^NO_REPLY$/i.test(s)) return "";
     const meaningful = s.replace(/[^\p{L}\p{N}]+/gu, "");
     if (meaningful.length < 24) return "";
     if (s.length > maxLen) s = s.slice(0, maxLen).trim() + "…";
@@ -303,15 +353,15 @@ function buildSessionEpisode({
     }
     const finalOutputs = cleanOutputs.slice(-2);
 
-    const hintClean = sanitizeTopic(String(titleHint || ""), 80);
-    const validHint = hintClean && hintClean !== "New thread" && !isNoiseTopicText(hintClean, { sessionId }) ? hintClean : "";
+    const hintClean = sanitizeTopic(simplifyAtFileMentions(String(titleHint || "")), 80);
+    const validHint = hintClean && hintClean !== "New thread" && hintClean !== "Home" && !isNoiseTopicText(hintClean, { sessionId }) ? hintClean : "";
     const title = validHint || sanitizeTopic(cleanProblems[0] || "", 68) || sanitizeTopic(finalOutputs[0] || "", 68);
     if (!title || isNoiseTopicText(title, { sessionId })) return null;
     // Require genuine work substance: at least 1 output OR (1 problem + tool actions)
     if (!finalOutputs.length && !(cleanProblems.length && (toolsUsed?.length || filesTouched?.length))) return null;
 
     const tokens = Object.values(dailyBuckets || {}).reduce((sum, b) => sum + num(b?.tokens), 0);
-    const project = normalizeProjectName(workspace ? path.basename(workspace) : "");
+    const project = normalizeWorkspaceProjectName(workspace);
     const activeMs = lastActive || startedAt || Date.now();
     const startMs = startedAt || activeMs;
 
@@ -534,15 +584,30 @@ function allocateCumulativeSessionBuckets(cache, ledgerKey, totals, activeDate, 
 }
 
 /**
- * 1. Codex Collector (~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl)
+ * 1. Codex Collector (~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl[.zst])
  */
-function parseCodexFile(fileInfo, cache) {
-    const sig = `codex4:${fileInfo.mtimeMs}:${fileInfo.size}`;
+function isAutomatedUserPrompt(rawMsg) {
+    if (typeof rawMsg !== "string") return false;
+    const stripped = rawMsg
+        .replace(/<user_request>|<\/user_request>|<USER_REQUEST>|<\/USER_REQUEST>/g, "")
+        .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+        .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
+        .trim();
+    return ORCA_AUTOMATED_PROMPT_RE.test(stripped);
+}
+
+function parseCodexFile(fileInfo, cache, orcaMetaMap = null) {
+    const baseName = path.basename(fileInfo.path).replace(/\.jsonl(?:\.zst)?$/i, "");
+    const uuidMatch = baseName.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+    const initialSessionId = uuidMatch ? uuidMatch[1] : baseName;
+    const initialMeta = orcaMetaMap ? orcaMetaMap.get(initialSessionId) : null;
+    const metaSig = initialMeta ? `${initialMeta.isAutomated ? 1 : 0}:${initialMeta.title || ""}:${initialMeta.cwd || ""}` : "";
+    const sig = `codex5:${fileInfo.mtimeMs}:${fileInfo.size}:${metaSig}`;
     const cached = cache.get(fileInfo.path, sig);
     if (cached) return cached;
 
-    let sessionId = path.basename(fileInfo.path, ".jsonl");
-    let workspace = "";
+    let sessionId = initialSessionId;
+    let workspace = initialMeta?.cwd || "";
     let lastActive = fileInfo.mtimeMs;
     let firstTs = 0;
     const dailyBuckets = {}; // date -> { input, output, cacheRead, cacheWrite, tokens }
@@ -553,9 +618,15 @@ function parseCodexFile(fileInfo, cache) {
     const filesTouched = new Set();
     let turns = 0;
     let prevTotal = null;
+    let sawAutomatedPrompt = Boolean(initialMeta?.isAutomated);
+    let isSubagent = false;
 
     const pushCodexTopic = (ts, rawMsg) => {
         if (typeof rawMsg !== "string" || !rawMsg) return;
+        if (isAutomatedUserPrompt(rawMsg)) {
+            sawAutomatedPrompt = true;
+            return;
+        }
         const clean = extractRealUserText(rawMsg);
         if (!clean || clean.length < 6 || /^\$[a-z0-9._-]+$/i.test(clean) || isNoiseTopicText(clean)) return;
         if (problems.length < 4 && !problems.includes(clean)) problems.push(clean);
@@ -564,13 +635,15 @@ function parseCodexFile(fileInfo, cache) {
         let list = topicsByDay.get(date);
         if (!list) { list = []; topicsByDay.set(date, list); }
         if (!list.some(x => x.text === clean)) {
-            list.push({ date, ts, source: "codex", project: normalizeProjectName(workspace ? path.basename(workspace) : ""), text: clean });
+            list.push({ date, ts, source: "codex", project: normalizeWorkspaceProjectName(workspace), text: clean });
             if (list.length > 8) list.shift();
         }
     };
 
     try {
-        const text = fs.readFileSync(fileInfo.path, "utf8");
+        const text = /\.zst$/i.test(fileInfo.path)
+            ? decompressZstdSync(fs.readFileSync(fileInfo.path))
+            : fs.readFileSync(fileInfo.path, "utf8");
         for (const line of text.split("\n")) {
             if (!line || line[0] !== "{") continue;
             let row;
@@ -580,7 +653,12 @@ function parseCodexFile(fileInfo, cache) {
             if (ts > lastActive) lastActive = ts;
 
             if (row.type === "session_meta" && row.payload) {
-                if (row.payload.session_id || row.payload.id) sessionId = String(row.payload.session_id || row.payload.id);
+                if (row.payload.source && typeof row.payload.source === "object" && row.payload.source.subagent) {
+                    isSubagent = true;
+                }
+                if (row.payload.id || row.payload.session_id) {
+                    sessionId = String(isSubagent ? (row.payload.id || row.payload.session_id) : (row.payload.session_id || row.payload.id));
+                }
                 if (typeof row.payload.cwd === "string" && path.isAbsolute(row.payload.cwd)) workspace = path.normalize(row.payload.cwd);
                 continue;
             }
@@ -649,21 +727,29 @@ function parseCodexFile(fileInfo, cache) {
         }
     } catch { /* unreadable */ }
 
+    const resolvedMeta = isSubagent ? null : ((orcaMetaMap && orcaMetaMap.get(sessionId)) || initialMeta);
+    if (!workspace && resolvedMeta?.cwd) workspace = resolvedMeta.cwd;
+    const titleHint = resolvedMeta?.title || "";
+    const isAutomated = Boolean(isSubagent || resolvedMeta?.isAutomated || (sawAutomatedPrompt && !problems.length));
+
     const topics = [];
-    const projName = normalizeProjectName(workspace ? path.basename(workspace) : "");
-    for (const d of [...topicsByDay.keys()].sort().slice(-14)) {
-        for (const t of topicsByDay.get(d)) {
-            if (!t.project && projName) t.project = projName;
-            topics.push(t);
+    const projName = normalizeWorkspaceProjectName(workspace);
+    if (!isAutomated) {
+        for (const d of [...topicsByDay.keys()].sort().slice(-14)) {
+            for (const t of topicsByDay.get(d)) {
+                if (!t.project && projName) t.project = projName;
+                topics.push(t);
+            }
         }
     }
 
-    const episode = buildSessionEpisode({
+    const episode = isAutomated ? null : buildSessionEpisode({
         source: "codex",
         sessionId,
         workspace,
         lastActive,
         startedAt: firstTs || lastActive,
+        titleHint,
         problems,
         toolsUsed: [...toolsUsed],
         filesTouched: [...filesTouched],
@@ -680,14 +766,17 @@ function parseCodexFile(fileInfo, cache) {
 /**
  * 2. Claude Code Collector (~/.claude/projects/<slug>/*.jsonl)
  */
-function parseClaudeFile(fileInfo, cache) {
-    const sig = `claude3:${fileInfo.mtimeMs}:${fileInfo.size}`;
+function parseClaudeFile(fileInfo, cache, orcaMetaMap = null) {
+    const initialSessionId = path.basename(fileInfo.path, ".jsonl");
+    const initialMeta = orcaMetaMap ? orcaMetaMap.get(initialSessionId) : null;
+    const metaSig = initialMeta ? `${initialMeta.isAutomated ? 1 : 0}:${initialMeta.title || ""}:${initialMeta.cwd || ""}` : "";
+    const sig = `claude4:${fileInfo.mtimeMs}:${fileInfo.size}:${metaSig}`;
     const cached = cache.get(fileInfo.path, sig);
     if (cached) return cached;
 
-    let sessionId = path.basename(fileInfo.path, ".jsonl");
+    let sessionId = initialSessionId;
     const slugDir = path.basename(path.dirname(fileInfo.path));
-    let workspace = decodeClaudeProjectSlug(slugDir);
+    let workspace = decodeClaudeProjectSlug(slugDir) || initialMeta?.cwd || "";
     let lastActive = fileInfo.mtimeMs;
     let firstTs = 0;
     const dailyBuckets = {};
@@ -697,6 +786,7 @@ function parseClaudeFile(fileInfo, cache) {
     const toolsUsed = new Set();
     const filesTouched = new Set();
     let turns = 0;
+    let sawAutomatedPrompt = Boolean(initialMeta?.isAutomated);
     const seenMsgUsage = new Set();
 
     try {
@@ -762,23 +852,35 @@ function parseClaudeFile(fileInfo, cache) {
                     : Array.isArray(msg?.content)
                         ? msg.content.map(c => (typeof c === "string" ? c : c?.text || "")).join(" ")
                         : "";
-                const clean = extractRealUserText(content);
-                if (clean.length >= 6 && !isNoiseTopicText(clean)) {
-                    if (problems.length < 4 && !problems.includes(clean)) problems.push(clean);
-                    if (topics.length < 12) {
-                        topics.push({ date: localDateKey(ts), ts, source: "claude", project: normalizeProjectName(workspace ? path.basename(workspace) : ""), text: clean });
+                if (isAutomatedUserPrompt(content)) {
+                    sawAutomatedPrompt = true;
+                } else {
+                    const clean = extractRealUserText(content);
+                    if (clean.length >= 6 && !isNoiseTopicText(clean)) {
+                        if (problems.length < 4 && !problems.includes(clean)) problems.push(clean);
+                        if (topics.length < 12) {
+                            topics.push({ date: localDateKey(ts), ts, source: "claude", project: normalizeWorkspaceProjectName(workspace), text: clean });
+                        }
                     }
                 }
             }
         }
     } catch { /* ignore */ }
 
-    const episode = buildSessionEpisode({
+    const isSubagent = /(?:^|[\\/])subagents(?:[\\/]|$)/i.test(fileInfo.path);
+    const resolvedMeta = isSubagent ? null : ((orcaMetaMap && orcaMetaMap.get(sessionId)) || initialMeta);
+    if (!workspace && resolvedMeta?.cwd) workspace = resolvedMeta.cwd;
+    const titleHint = resolvedMeta?.title || "";
+    const isAutomated = Boolean(isSubagent || resolvedMeta?.isAutomated || (sawAutomatedPrompt && !problems.length));
+    const finalTopics = isAutomated ? [] : topics;
+
+    const episode = isAutomated ? null : buildSessionEpisode({
         source: "claude",
         sessionId,
         workspace,
         lastActive,
         startedAt: firstTs || lastActive,
+        titleHint,
         problems,
         toolsUsed: [...toolsUsed],
         filesTouched: [...filesTouched],
@@ -787,29 +889,32 @@ function parseClaudeFile(fileInfo, cache) {
         dailyBuckets,
     });
 
-    const parsed = { source: "claude", sessionId, workspace, lastActive, dailyBuckets, topics, episode };
+    const parsed = { source: "claude", sessionId, workspace, lastActive, dailyBuckets, topics: finalTopics, episode };
     cache.set(fileInfo.path, sig, parsed);
     return parsed;
 }
 
 /**
- * 3. Antigravity Collector (T3 Code ACP transcripts + ~/.gemini/antigravity/brain)
+ * 3. Antigravity Collector (T3 Code ACP transcripts + Orca agy-sessions + ~/.gemini/antigravity/brain)
  * Reads real top-level token counters (`input_tokens`, `output_tokens`, `cache_read_tokens`),
- * resolves workspace & thread title from T3 Code statev2.sqlite, and builds a structured session episode
- * capturing project theme, problems, process (tools & files), and final outputs/conclusions.
+ * resolves workspace & thread title from T3 Code statev2.sqlite and Orca agent-session-domain.db,
+ * and builds a structured session episode capturing project theme, problems, process, and final outputs.
  */
-function parseAntigravityTranscript(fileInfo, cache, t3MetaMap = null) {
-    const sig = `ag4:${fileInfo.mtimeMs}:${fileInfo.size}`;
-    const cached = cache.get(fileInfo.path, sig);
-    if (cached) return cached;
-
+function parseAntigravityTranscript(fileInfo, cache, metaMap = null) {
     // Path shape: .../brain/<conv-id>/.system_generated/logs/transcript.jsonl
     const parts = fileInfo.path.split(path.sep);
     const brainIdx = parts.lastIndexOf("brain");
     const sessionId = brainIdx >= 0 && parts[brainIdx + 1] ? parts[brainIdx + 1] : path.basename(path.dirname(fileInfo.path));
-    const t3Meta = t3MetaMap ? t3MetaMap.get(sessionId) : null;
-    let workspace = (typeof t3Meta === "string" ? t3Meta : t3Meta?.cwd) || "";
-    const titleHint = typeof t3Meta === "object" && t3Meta?.title ? t3Meta.title : "";
+    const meta = metaMap ? metaMap.get(sessionId) : null;
+    const metaSig = typeof meta === "object" && meta
+        ? `${meta.isAutomated ? 1 : 0}:${meta.title || ""}:${meta.cwd || ""}`
+        : String(meta || "");
+    const sig = `ag5:${fileInfo.mtimeMs}:${fileInfo.size}:${metaSig}`;
+    const cached = cache.get(fileInfo.path, sig);
+    if (cached) return cached;
+
+    let workspace = (typeof meta === "string" ? meta : meta?.cwd) || "";
+    const titleHint = typeof meta === "object" && meta?.title ? meta.title : "";
     let lastActive = fileInfo.mtimeMs;
     let firstTs = 0;
     const dailyBuckets = {};
@@ -819,6 +924,7 @@ function parseAntigravityTranscript(fileInfo, cache, t3MetaMap = null) {
     const toolsUsed = new Set();
     const filesTouched = new Set();
     let turns = 0;
+    let sawAutomatedPrompt = Boolean(typeof meta === "object" && meta?.isAutomated);
 
     try {
         const text = fs.readFileSync(fileInfo.path, "utf8");
@@ -888,30 +994,37 @@ function parseAntigravityTranscript(fileInfo, cache, t3MetaMap = null) {
             }
 
             if (row.type === "USER_INPUT" && typeof row.content === "string") {
-                const clean = extractRealUserText(row.content);
-                if (clean.length >= 6 && !isNoiseTopicText(clean)) {
-                    if (problems.length < 4 && !problems.includes(clean)) problems.push(clean);
-                    let dayList = topicsByDay.get(date);
-                    if (!dayList) { dayList = []; topicsByDay.set(date, dayList); }
-                    if (!dayList.some(x => x.text === clean)) {
-                        dayList.push({ date, ts, source: "antigravity", project: normalizeProjectName(workspace ? path.basename(workspace) : ""), text: clean });
-                        if (dayList.length > 8) dayList.shift();
+                if (isAutomatedUserPrompt(row.content)) {
+                    sawAutomatedPrompt = true;
+                } else {
+                    const clean = extractRealUserText(row.content);
+                    if (clean.length >= 6 && !isNoiseTopicText(clean)) {
+                        if (problems.length < 4 && !problems.includes(clean)) problems.push(clean);
+                        let dayList = topicsByDay.get(date);
+                        if (!dayList) { dayList = []; topicsByDay.set(date, dayList); }
+                        if (!dayList.some(x => x.text === clean)) {
+                            dayList.push({ date, ts, source: "antigravity", project: normalizeWorkspaceProjectName(workspace), text: clean });
+                            if (dayList.length > 8) dayList.shift();
+                        }
                     }
                 }
             }
         }
     } catch { /* ignore */ }
 
+    const isAutomated = Boolean((typeof meta === "object" && meta?.isAutomated) || (sawAutomatedPrompt && !problems.length));
     const topics = [];
-    const projName = normalizeProjectName(workspace ? path.basename(workspace) : "");
-    for (const d of [...topicsByDay.keys()].sort().slice(-14)) {
-        for (const t of topicsByDay.get(d)) {
-            if (!t.project && projName) t.project = projName;
-            topics.push(t);
+    const projName = normalizeWorkspaceProjectName(workspace);
+    if (!isAutomated) {
+        for (const d of [...topicsByDay.keys()].sort().slice(-14)) {
+            for (const t of topicsByDay.get(d)) {
+                if (!t.project && projName) t.project = projName;
+                topics.push(t);
+            }
         }
     }
 
-    const episode = buildSessionEpisode({
+    const episode = isAutomated ? null : buildSessionEpisode({
         source: "antigravity",
         sessionId,
         workspace,
@@ -1649,6 +1762,532 @@ async function collectT3CodeSessions(home, env, customPath, sinceMs) {
 }
 
 /**
+ * 9. Orca Unified Conversation Collector
+ * Reads Orca's native SQLite journal (`agent-session-domain.db`) + search index (`ai-vault/session-search.sqlite`)
+ * across macOS, Windows, and Linux:
+ *  - Enriches Codex/Claude/Antigravity native logs with Orca conversation titles, resolved cwd, and automation flags
+ *  - Collects Orca-exclusive chats (Grok, multi-provider carried-over chats, multi-day bot/group chats, remote chats)
+ *  - Filters automated bot sweeps (`Look around`, `Tidy-up`, first-run setup) while preventing duplicate episodes/tokens
+ */
+function resolveOrcaDataDirs(home, env = process.env, customPath = "") {
+    const rawCandidates = [];
+    if (typeof customPath === "string" && customPath.trim()) {
+        const p = path.resolve(customPath.trim());
+        if (fs.existsSync(p)) {
+            try {
+                rawCandidates.push(fs.statSync(p).isFile() ? path.dirname(p) : p);
+            } catch { /* ignore */ }
+        }
+    }
+    if (env?.ORCA_DATA_DIR) rawCandidates.push(env.ORCA_DATA_DIR);
+    if (env?.ORCA_APP_DIR) rawCandidates.push(env.ORCA_APP_DIR);
+    rawCandidates.push(path.join(home, "Library", "Application Support", "orca"));
+    if (env?.APPDATA) rawCandidates.push(path.join(env.APPDATA, "orca"));
+    if (env?.LOCALAPPDATA) rawCandidates.push(path.join(env.LOCALAPPDATA, "orca"));
+    if (env?.XDG_CONFIG_HOME) rawCandidates.push(path.join(env.XDG_CONFIG_HOME, "orca"));
+    rawCandidates.push(path.join(home, ".config", "orca"));
+
+    const out = [];
+    const seen = new Set();
+    for (const cand of rawCandidates) {
+        if (!cand || !fs.existsSync(cand)) continue;
+        let resolved;
+        try {
+            resolved = fs.realpathSync(cand);
+        } catch {
+            resolved = path.resolve(cand);
+        }
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        out.push(resolved);
+    }
+    return out;
+}
+
+function extractOrcaWorkspacePath(workspaceId) {
+    if (typeof workspaceId !== "string" || !workspaceId) return "";
+    const sepIdx = workspaceId.indexOf("::");
+    if (sepIdx >= 0) {
+        const candidate = workspaceId.slice(sepIdx + 2).trim();
+        if (candidate && (path.isAbsolute(candidate) || /^[A-Za-z]:[\\/]/.test(candidate))) {
+            return path.normalize(candidate);
+        }
+    }
+    if (path.isAbsolute(workspaceId) || /^[A-Za-z]:[\\/]/.test(workspaceId)) {
+        return path.normalize(workspaceId);
+    }
+    return "";
+}
+
+function extractOrcaMessageText(payload) {
+    const blocks = payload?.body?.blocks;
+    if (Array.isArray(blocks)) {
+        const parts = [];
+        for (const b of blocks) {
+            if (!b) continue;
+            if (typeof b === "string") parts.push(b);
+            else if (typeof b.text === "string" && b.text.trim()) parts.push(b.text);
+        }
+        return parts.join("\n").trim();
+    }
+    if (typeof payload?.body?.text === "string") return payload.body.text.trim();
+    return "";
+}
+
+function extractOrcaNativeHandles(record) {
+    const handles = [];
+    const seen = new Set();
+    const chain = Array.isArray(record?.providerHandleChain) ? record.providerHandleChain : [];
+    for (const entry of chain) {
+        const h = entry?.handle;
+        if (!h || typeof h !== "object") continue;
+        const id = String(h.threadId || h.nativeId || h.sessionId || "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const provider = String(h.provider || h.agent || record?.provider || "").trim().toLowerCase();
+        handles.push({ id, provider });
+    }
+    return handles;
+}
+
+async function loadOrcaSearchMeta(orcaDir) {
+    const byOrcaSession = new Map();
+    const byNativeId = new Map();
+    const searchDb = path.join(orcaDir, "ai-vault", "session-search.sqlite");
+    if (!fs.existsSync(searchDb)) return { byOrcaSession, byNativeId };
+    const sql = `SELECT agent, session_id, file_path, title, cwd FROM sessions WHERE (cwd IS NOT NULL AND cwd != '') OR (title IS NOT NULL AND title != '') ORDER BY id DESC LIMIT 4000;`;
+    try {
+        const rows = await querySqliteReadOnly(searchDb, sql, { timeout: 6000, maxBuffer: 12 * 1024 * 1024 });
+        for (const r of rows) {
+            const rawCwd = typeof r.cwd === "string" ? r.cwd.trim() : "";
+            const cwd = rawCwd && (path.isAbsolute(rawCwd) || /^[A-Za-z]:[\\/]/.test(rawCwd)) ? path.normalize(rawCwd) : "";
+            const title = typeof r.title === "string" ? r.title.trim() : "";
+            const meta = { cwd, title, agent: String(r.agent || "").trim().toLowerCase() };
+            const m = String(r.file_path || "").match(/#orca-journal:([^#]+)$/);
+            if (m && m[1] && !byOrcaSession.has(m[1])) {
+                byOrcaSession.set(m[1], meta);
+            }
+            if (r.session_id && !byNativeId.has(String(r.session_id))) {
+                byNativeId.set(String(r.session_id), meta);
+            }
+        }
+    } catch { /* ignore schema mismatch or unreadable index */ }
+    return { byOrcaSession, byNativeId };
+}
+
+function loadOrcaLookAroundSessionIds(orcaDir) {
+    const ids = new Set();
+    const fp = path.join(orcaDir, "bot-look-around.json");
+    if (!fs.existsSync(fp)) return ids;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+        const bots = parsed?.bots && typeof parsed.bots === "object" ? Object.values(parsed.bots) : [];
+        for (const b of bots) {
+            const runs = Array.isArray(b?.runs) ? b.runs : [];
+            for (const run of runs) {
+                if (run?.sessionId) ids.add(String(run.sessionId));
+            }
+        }
+    } catch { /* ignore */ }
+    return ids;
+}
+
+async function loadOrcaMetaIndex(home, env, customPath = "") {
+    const orcaDirs = resolveOrcaDataDirs(home, env, customPath);
+    const nativeMetaMap = new Map();
+    const dbEntries = [];
+    const errors = [];
+
+    for (const orcaDir of orcaDirs) {
+        const dbPath = path.join(orcaDir, "agent-session-domain.db");
+        const searchMeta = await loadOrcaSearchMeta(orcaDir);
+        const lookAroundIds = loadOrcaLookAroundSessionIds(orcaDir);
+
+        // Seed nativeMetaMap from session-search.sqlite first (lower priority than agent_session_records)
+        for (const [nativeId, sm] of searchMeta.byNativeId.entries()) {
+            if (!nativeMetaMap.has(nativeId)) {
+                nativeMetaMap.set(nativeId, {
+                    cwd: sm.cwd || "",
+                    title: sm.title || "",
+                    provider: sm.agent || "",
+                    isAutomated: isOrcaAutomatedTitle(sm.title),
+                });
+            }
+        }
+
+        if (!fs.existsSync(dbPath)) continue;
+        try {
+            const rows = await querySqliteReadOnly(
+                dbPath,
+                `SELECT session_id, record_json FROM agent_session_records;`,
+                { timeout: 8000, maxBuffer: 24 * 1024 * 1024 }
+            );
+            const records = [];
+            for (const row of rows) {
+                if (!row?.session_id || typeof row.record_json !== "string") continue;
+                let rec;
+                try { rec = JSON.parse(row.record_json); } catch { continue; }
+                const sid = String(row.session_id);
+                const provider = String(rec.provider || "").trim().toLowerCase() || "orca";
+                const handles = extractOrcaNativeHandles(rec);
+                const nativeIds = handles.map(h => h.id);
+                const distinctProviders = [...new Set([provider, ...handles.map(h => h.provider)].filter(Boolean))];
+                const smByOrca = searchMeta.byOrcaSession.get(sid);
+                let smByNative = null;
+                for (let i = handles.length - 1; i >= 0; i--) {
+                    const hit = searchMeta.byNativeId.get(handles[i].id);
+                    if (hit) { smByNative = hit; break; }
+                }
+                const workspace = extractOrcaWorkspacePath(rec.location?.workspaceId)
+                    || smByOrca?.cwd
+                    || smByNative?.cwd
+                    || "";
+                const rawTitle = String(rec.conversationName || smByOrca?.title || smByNative?.title || "").trim();
+                const isAutomated = lookAroundIds.has(sid) || isOrcaAutomatedTitle(rawTitle);
+                const createdAt = num(rec.createdAt);
+                const updatedAt = num(rec.updatedAt) || createdAt;
+                const entry = {
+                    sessionId: sid,
+                    provider,
+                    distinctProviders,
+                    handles,
+                    nativeIds,
+                    workspace,
+                    title: rawTitle,
+                    isAutomated,
+                    createdAt,
+                    updatedAt,
+                };
+                records.push(entry);
+
+                for (const h of handles) {
+                    const prev = nativeMetaMap.get(h.id) || {};
+                    nativeMetaMap.set(h.id, {
+                        cwd: workspace || prev.cwd || "",
+                        title: rawTitle || prev.title || "",
+                        orcaSessionId: sid,
+                        provider: h.provider || provider || prev.provider || "",
+                        isAutomated: Boolean(isAutomated || prev.isAutomated),
+                    });
+                }
+            }
+            dbEntries.push({ orcaDir, dbPath, records });
+        } catch (err) {
+            errors.push(`${path.basename(dbPath)}: ${err?.message || String(err)}`);
+        }
+    }
+
+    return { orcaDirs, dbEntries, nativeMetaMap, errors };
+}
+
+async function collectOrcaSessions(home, env, customPath, sinceMs, { orcaMeta = null, coveredNativeIds = new Set(), coveredEpisodeNativeIds = new Set() } = {}) {
+    const metaIndex = orcaMeta || await loadOrcaMetaIndex(home, env, customPath);
+    const sessions = [];
+    const errors = [...(metaIndex.errors || [])];
+    const dbPaths = [];
+    let episodesEmitted = 0;
+
+    const makeDet = () => ({ problems: [], outputs: [], tools: new Set(), files: new Set(), turns: 0, firstTs: 0, lastTs: 0 });
+
+    for (const { dbPath, records } of metaIndex.dbEntries || []) {
+        dbPaths.push(dbPath);
+        const recentRecords = records.filter(r => !sinceMs || (r.updatedAt || r.createdAt || 0) >= sinceMs);
+        if (!recentRecords.length) continue;
+        const recordById = new Map(recentRecords.map(r => [r.sessionId, r]));
+
+        const detBySession = new Map();
+        const detBySessionDay = new Map();
+        const topicsBySessionDay = new Map();
+        const automatedPromptSessions = new Set();
+
+        const getSessionDet = sid => {
+            let d = detBySession.get(sid);
+            if (!d) { d = makeDet(); detBySession.set(sid, d); }
+            return d;
+        };
+        const getDayDet = (sid, dayKey) => {
+            let map = detBySessionDay.get(sid);
+            if (!map) { map = new Map(); detBySessionDay.set(sid, map); }
+            let d = map.get(dayKey);
+            if (!d) { d = makeDet(); map.set(dayKey, d); }
+            return d;
+        };
+        const touchTs = (det, ts) => {
+            if (!ts) return;
+            if (!det.firstTs || ts < det.firstTs) det.firstTs = ts;
+            if (ts > det.lastTs) det.lastTs = ts;
+        };
+
+        try {
+            // 1. Active user & assistant messages (excluding hidden, tombstoned, and removed turns)
+            const msgSql = `
+                SELECT ji.session_id, ji.ordinal, ji.message_role, ji.payload_json
+                FROM journal_items ji
+                LEFT JOIN journal_chat_state cs ON cs.session_id = ji.session_id
+                WHERE ji.hidden = 0
+                  AND ji.kind = 'message'
+                  AND ji.message_role IN ('user', 'assistant')
+                  AND (cs.epoch IS NULL OR ji.epoch = cs.epoch)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM journal_item_tombstones t
+                      WHERE t.session_id = ji.session_id AND t.epoch = ji.epoch AND t.item_id = ji.item_id
+                  )
+                  AND (ji.turn_id IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM journal_removed_turns rt
+                      WHERE rt.session_id = ji.session_id AND rt.epoch = ji.epoch AND rt.turn_id = ji.turn_id
+                  ))
+                ORDER BY ji.session_id, ji.ordinal ASC;
+            `;
+            const msgRows = await querySqliteReadOnly(dbPath, msgSql, { timeout: 12000, maxBuffer: 48 * 1024 * 1024 });
+            for (const row of msgRows) {
+                const sid = String(row.session_id || "");
+                const rec = recordById.get(sid);
+                if (!rec || rec.isAutomated) continue;
+                let payload;
+                try { payload = JSON.parse(row.payload_json); } catch { continue; }
+                const rawText = extractOrcaMessageText(payload);
+                if (!rawText) continue;
+                const ts = num(payload.observedAt) || rec.updatedAt || rec.createdAt;
+                const dayKey = ts ? localDateKey(ts) : localDateKey(rec.updatedAt || Date.now());
+                const sDet = getSessionDet(sid);
+                const dDet = getDayDet(sid, dayKey);
+                touchTs(sDet, ts);
+                touchTs(dDet, ts);
+
+                if (row.message_role === "user") {
+                    if (isAutomatedUserPrompt(rawText)) {
+                        automatedPromptSessions.add(sid);
+                        continue;
+                    }
+                    const clean = extractRealUserText(rawText);
+                    if (clean && clean.length >= 6 && !isNoiseTopicText(clean, { sessionId: sid })) {
+                        for (const target of [sDet, dDet]) {
+                            if (!target.problems.includes(clean)) {
+                                target.problems.push(clean);
+                                if (target.problems.length > 6) target.problems.shift();
+                            }
+                            collectFileRefs(rawText, target.files);
+                        }
+                        let tMap = topicsBySessionDay.get(sid);
+                        if (!tMap) { tMap = new Map(); topicsBySessionDay.set(sid, tMap); }
+                        let tList = tMap.get(dayKey);
+                        if (!tList) { tList = []; tMap.set(dayKey, tList); }
+                        if (tList.length < 6 && !tList.some(x => x.text === clean)) {
+                            tList.push({ date: dayKey, ts, text: clean });
+                        }
+                    }
+                } else if (row.message_role === "assistant") {
+                    sDet.turns++;
+                    dDet.turns++;
+                    const cleaned = cleanAssistantOutput(rawText, 420);
+                    if (cleaned) {
+                        for (const target of [sDet, dDet]) {
+                            target.outputs.push(rawText);
+                            if (target.outputs.length > 6) target.outputs.shift();
+                            collectFileRefs(rawText, target.files);
+                        }
+                    }
+                }
+            }
+
+            // 2. Lightweight tool-call summary (tool name & input file refs, without giant outputs)
+            const toolSql = `
+                SELECT ji.session_id,
+                       json_extract(ji.payload_json, '$.observedAt') AS observed_at,
+                       json_extract(ji.payload_json, '$.body.name') AS tool_name,
+                       substr(COALESCE(json_extract(ji.payload_json, '$.body.input'), ''), 1, 600) AS tool_input
+                FROM journal_items ji
+                LEFT JOIN journal_chat_state cs ON cs.session_id = ji.session_id
+                WHERE ji.hidden = 0
+                  AND ji.kind = 'tool-call'
+                  AND (cs.epoch IS NULL OR ji.epoch = cs.epoch)
+                ORDER BY ji.rowid DESC
+                LIMIT 15000;
+            `;
+            try {
+                const toolRows = await querySqliteReadOnly(dbPath, toolSql, { timeout: 10000, maxBuffer: 24 * 1024 * 1024 });
+                for (const tr of toolRows) {
+                    const sid = String(tr.session_id || "");
+                    const rec = recordById.get(sid);
+                    if (!rec || rec.isAutomated || !detBySession.has(sid)) continue;
+                    const ts = num(tr.observed_at) || rec.updatedAt || rec.createdAt;
+                    const dayKey = ts ? localDateKey(ts) : "";
+                    const targets = [detBySession.get(sid)];
+                    const dMap = detBySessionDay.get(sid);
+                    if (dayKey && dMap?.has(dayKey)) targets.push(dMap.get(dayKey));
+                    for (const target of targets) {
+                        if (tr.tool_name) target.tools.add(String(tr.tool_name));
+                        if (typeof tr.tool_input === "string" && tr.tool_input) collectFileRefs(tr.tool_input, target.files);
+                    }
+                }
+            } catch { /* optional enrichment */ }
+
+            // 3. Lightweight diff file paths (without giant unified patches)
+            const diffSql = `
+                SELECT ji.session_id,
+                       json_extract(ji.payload_json, '$.observedAt') AS observed_at,
+                       json_extract(ji.payload_json, '$.body.path') AS file_path
+                FROM journal_items ji
+                LEFT JOIN journal_chat_state cs ON cs.session_id = ji.session_id
+                WHERE ji.hidden = 0
+                  AND ji.kind = 'diff'
+                  AND (cs.epoch IS NULL OR ji.epoch = cs.epoch)
+                ORDER BY ji.rowid DESC
+                LIMIT 5000;
+            `;
+            try {
+                const diffRows = await querySqliteReadOnly(dbPath, diffSql, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
+                for (const dr of diffRows) {
+                    const sid = String(dr.session_id || "");
+                    const rec = recordById.get(sid);
+                    if (!rec || rec.isAutomated || !detBySession.has(sid)) continue;
+                    const fp = typeof dr.file_path === "string" ? dr.file_path.trim() : "";
+                    if (!fp) continue;
+                    const base = path.basename(fp);
+                    if (!base) continue;
+                    const ts = num(dr.observed_at) || rec.updatedAt || rec.createdAt;
+                    const dayKey = ts ? localDateKey(ts) : "";
+                    const targets = [detBySession.get(sid)];
+                    const dMap = detBySessionDay.get(sid);
+                    if (dayKey && dMap?.has(dayKey)) targets.push(dMap.get(dayKey));
+                    for (const target of targets) {
+                        if (target.files.size < 10) target.files.add(base);
+                    }
+                }
+            } catch { /* optional enrichment */ }
+        } catch (err) {
+            errors.push(`${path.basename(dbPath)}: ${err?.message || String(err)}`);
+        }
+
+        for (const rec of recentRecords) {
+            const sid = rec.sessionId;
+            const sDet = detBySession.get(sid);
+            if (!sDet) continue;
+            const isAutomated = Boolean(rec.isAutomated || (automatedPromptSessions.has(sid) && !sDet.problems.length));
+            if (isAutomated) continue;
+
+            const activeTs = Math.max(rec.updatedAt || 0, sDet.lastTs || 0, rec.createdAt || 0);
+            if (sinceMs && activeTs < sinceMs) continue;
+            const startTs = sDet.firstTs || rec.createdAt || activeTs;
+            const workspace = rec.workspace || "";
+            const projName = normalizeWorkspaceProjectName(workspace);
+
+            const dayMap = detBySessionDay.get(sid);
+            const multiDayKeys = dayMap
+                ? [...dayMap.keys()].filter(k => {
+                    const d = dayMap.get(k);
+                    return d && (d.problems.length || d.outputs.length);
+                }).sort().slice(-14)
+                : [];
+            const isMultiDay = multiDayKeys.length > 1;
+            const hasMultipleHandlesOrProviders = rec.nativeIds.length > 1 || rec.distinctProviders.length > 1;
+            const allHandlesCoveredByEpisode = rec.nativeIds.length > 0 && rec.nativeIds.every(id => coveredEpisodeNativeIds.has(id));
+            const skipDuplicateEpisode = allHandlesCoveredByEpisode && !hasMultipleHandlesOrProviders && !isMultiDay;
+
+            const topics = [];
+            if (!skipDuplicateEpisode) {
+                const tMap = topicsBySessionDay.get(sid);
+                if (tMap) {
+                    for (const dayKey of [...tMap.keys()].sort().slice(-14)) {
+                        for (const entry of tMap.get(dayKey)) {
+                            if (!topics.some(t => t.date === entry.date && t.text === entry.text)) {
+                                topics.push({ date: entry.date, ts: entry.ts, source: "orca", project: projName, text: entry.text });
+                            }
+                        }
+                    }
+                }
+                const cleanTitle = sanitizeTopic(simplifyAtFileMentions(rec.title), 180);
+                if (!topics.length && cleanTitle && cleanTitle !== "Home" && !isNoiseTopicText(cleanTitle, { sessionId: sid })) {
+                    topics.push({ date: localDateKey(activeTs), ts: activeTs, source: "orca", project: projName, text: cleanTitle });
+                }
+            }
+
+            let episode = null;
+            const dayEpisodes = [];
+            if (!skipDuplicateEpisode) {
+                const profileLabel = rec.distinctProviders.length > 1
+                    ? `orca:${rec.distinctProviders.join("+")}`
+                    : `orca:${rec.provider}`;
+                if (isMultiDay) {
+                    for (const dayKey of multiDayKeys) {
+                        const dDet = dayMap.get(dayKey);
+                        if (!dDet) continue;
+                        const dayTitle = dDet.problems[dDet.problems.length - 1] || (rec.title !== "Home" ? rec.title : "");
+                        const dayEp = buildSessionEpisode({
+                            source: "orca",
+                            sessionId: `${sid}@${dayKey}`,
+                            workspace,
+                            lastActive: dDet.lastTs || activeTs,
+                            startedAt: dDet.firstTs || dDet.lastTs || activeTs,
+                            titleHint: dayTitle,
+                            problems: dDet.problems.slice(-4),
+                            toolsUsed: [...dDet.tools],
+                            filesTouched: [...dDet.files],
+                            outputs: dDet.outputs,
+                            turns: dDet.turns,
+                            dailyBuckets: {},
+                        });
+                        if (dayEp) {
+                            dayEp.profile = profileLabel;
+                            dayEpisodes.push(dayEp);
+                        }
+                    }
+                    if (dayEpisodes.length) {
+                        episode = dayEpisodes[dayEpisodes.length - 1];
+                        episodesEmitted += dayEpisodes.length;
+                    }
+                }
+                if (!dayEpisodes.length) {
+                    episode = buildSessionEpisode({
+                        source: "orca",
+                        sessionId: sid,
+                        workspace,
+                        lastActive: activeTs,
+                        startedAt: startTs,
+                        titleHint: rec.title !== "Home" ? rec.title : "",
+                        problems: sDet.problems.slice(-4),
+                        toolsUsed: [...sDet.tools],
+                        filesTouched: [...sDet.files],
+                        outputs: sDet.outputs,
+                        turns: sDet.turns,
+                        dailyBuckets: {},
+                    });
+                    if (episode) {
+                        episode.profile = profileLabel;
+                        episodesEmitted += 1;
+                    }
+                }
+            }
+
+            // Avoid counting a session twice in window totals when its native provider already tracked it
+            const alreadyTrackedNatively = rec.nativeIds.length > 0 && rec.nativeIds.every(id => coveredNativeIds.has(id));
+            if (!alreadyTrackedNatively || episode || dayEpisodes.length || topics.length) {
+                sessions.push({
+                    source: "orca",
+                    sessionId: sid,
+                    profile: `orca:${rec.provider}`,
+                    workspace,
+                    lastActive: activeTs,
+                    dailyBuckets: {},
+                    topics,
+                    episode,
+                    episodes: dayEpisodes.length > 1 ? dayEpisodes : undefined,
+                });
+            }
+        }
+    }
+
+    sessions.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+    return {
+        paths: dbPaths.length ? dbPaths : (metaIndex.orcaDirs || []),
+        filesScanned: dbPaths.length,
+        sessions,
+        episodesEmitted,
+        errors,
+    };
+}
+
+/**
  * Aggregate native parsed sessions into QLEX Usage Report + Diagnostics + Topics
  */
 function buildWindowReport(parsedSessions, sinceDateKey) {
@@ -1741,11 +2380,24 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     const allSessions = [];
     const diagnostics = {};
 
-    // 1. Codex
+    // Preload Orca metadata index (titles, cwd resolution, automated-run flags) so Codex/Claude/Antigravity benefit too
+    const orcaMeta = await loadOrcaMetaIndex(home, env, customPaths.orca);
+    const orcaNativeMeta = orcaMeta.nativeMetaMap;
+
+    // 1. Codex (supports both .jsonl and Orca-archived .jsonl.zst rollouts; deduplicates if both exist)
     const codexDir = customPaths.codex || path.join(env.CODEX_HOME || path.join(home, ".codex"), "sessions");
-    const codexFiles = walkFiles(codexDir, name => /^rollout-.*\.jsonl$/.test(name), { maxDepth: 4, maxFiles: 300, minMtimeMs });
+    const rawCodexFiles = walkFiles(codexDir, name => /^rollout-.*\.jsonl(?:\.zst)?$/.test(name), { maxDepth: 4, maxFiles: 450, minMtimeMs });
+    const codexByBase = new Map();
+    for (const f of rawCodexFiles) {
+        const key = f.path.replace(/\.zst$/i, "");
+        const prev = codexByBase.get(key);
+        if (!prev || (/\.zst$/i.test(prev.path) && !/\.zst$/i.test(f.path))) {
+            codexByBase.set(key, f);
+        }
+    }
+    const codexFiles = [...codexByBase.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 400);
     await yieldCollectorLoop();
-    const codexSessions = await mapChunked(codexFiles, f => parseCodexFile(f, cache));
+    const codexSessions = await mapChunked(codexFiles, f => parseCodexFile(f, cache, orcaNativeMeta));
     allSessions.push(...codexSessions);
     diagnostics.codex = {
         source: "codex", label: SOURCE_LABELS.codex,
@@ -1760,7 +2412,7 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
     const claudeDir = customPaths.claude || path.join(home, ".claude", "projects");
     const claudeFiles = walkFiles(claudeDir, name => name.endsWith(".jsonl"), { maxDepth: 4, maxFiles: 350, minMtimeMs });
     await yieldCollectorLoop();
-    const claudeSessions = await mapChunked(claudeFiles, f => parseClaudeFile(f, cache));
+    const claudeSessions = await mapChunked(claudeFiles, f => parseClaudeFile(f, cache, orcaNativeMeta));
     allSessions.push(...claudeSessions);
     diagnostics.claude = {
         source: "claude", label: SOURCE_LABELS.claude,
@@ -1771,19 +2423,30 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
         status: claudeFiles.length ? "ok" : (fs.existsSync(claudeDir) ? "empty" : "missing"),
     };
 
-    // 3. Antigravity (T3 Code ACP + ~/.gemini/antigravity)
+    // 3. Antigravity (T3 Code ACP + Orca agy-sessions + ~/.gemini/antigravity)
     const t3WorkspaceMap = await loadT3AntigravityWorkspaceMap(home, env, customPaths.t3code);
+    const agMetaMap = new Map(t3WorkspaceMap);
+    for (const [id, meta] of orcaNativeMeta.entries()) {
+        const prev = agMetaMap.get(id);
+        agMetaMap.set(id, {
+            cwd: meta.cwd || (typeof prev === "string" ? prev : prev?.cwd) || "",
+            title: meta.title || (typeof prev === "object" ? prev?.title : "") || "",
+            isAutomated: Boolean(meta.isAutomated),
+        });
+    }
     const agRoots = [
         customPaths.antigravity,
         path.join(home, ".t3", "userdata", "providers", "antigravity"),
+        ...orcaMeta.orcaDirs.map(d => path.join(d, "agy-sessions")),
         path.join(home, ".gemini", "antigravity", "brain"),
-    ].filter(p => p && fs.existsSync(p));
+    ].filter((p, idx, arr) => p && fs.existsSync(p) && arr.indexOf(p) === idx);
     const agFiles = [];
     for (const root of agRoots) {
         agFiles.push(...walkFiles(root, name => name === "transcript.jsonl", { maxDepth: 6, maxFiles: 250, minMtimeMs }));
     }
+    agFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
     await yieldCollectorLoop();
-    const agSessions = await mapChunked(agFiles, f => parseAntigravityTranscript(f, cache, t3WorkspaceMap));
+    const agSessions = await mapChunked(agFiles, f => parseAntigravityTranscript(f, cache, agMetaMap));
     allSessions.push(...agSessions);
     diagnostics.antigravity = {
         source: "antigravity", label: SOURCE_LABELS.antigravity,
@@ -1886,6 +2549,36 @@ async function collectAllNative({ home = homedir(), env = process.env, cachePath
         status: t3Res.sessions.length ? "ok" : (t3Res.paths.length ? "empty" : "missing"),
     };
 
+    // 9. Orca Unified Conversation Journal (deduplicated against native Codex/Claude/Antigravity)
+    const coveredNativeIds = new Set();
+    const coveredEpisodeNativeIds = new Set();
+    for (const s of [...codexSessions, ...claudeSessions, ...agSessions]) {
+        if (!s?.sessionId) continue;
+        coveredNativeIds.add(String(s.sessionId));
+        if (s.episode || (Array.isArray(s.episodes) && s.episodes.length)) {
+            coveredEpisodeNativeIds.add(String(s.sessionId));
+        }
+    }
+    await yieldCollectorLoop();
+    const orcaRes = await collectOrcaSessions(home, env, customPaths.orca, minMtimeMs, {
+        orcaMeta,
+        coveredNativeIds,
+        coveredEpisodeNativeIds,
+    });
+    allSessions.push(...orcaRes.sessions);
+    diagnostics.orca = {
+        source: "orca", label: SOURCE_LABELS.orca,
+        paths: orcaRes.paths,
+        filesScanned: orcaRes.filesScanned,
+        sessionsFound: orcaRes.sessions.length,
+        episodesEmitted: orcaRes.episodesEmitted,
+        lastActive: orcaRes.sessions[0]?.lastActive || 0,
+        status: orcaRes.sessions.length
+            ? "ok"
+            : (orcaRes.errors?.length ? "error" : (orcaRes.paths.length ? "empty" : "missing")),
+        ...(orcaRes.errors?.length ? { error: orcaRes.errors.join("; ").slice(0, 240) } : {}),
+    };
+
     const todayKey = localDateKey(now);
     const weekStart = localDateKey(now - 6 * 86400_000);
     const topicsByDate = new Map();
@@ -1942,15 +2635,20 @@ module.exports = {
     collectAllNative,
     collectHermesSessions,
     collectHermesMemories,
+    collectOrcaSessions,
+    resolveOrcaDataDirs,
+    loadOrcaMetaIndex,
     querySqliteReadOnly,
     buildWindowReport,
     createFileCache,
     allocateCumulativeSessionBuckets,
     parseCodexFile,
+    parseClaudeFile,
     parseDshFile,
     parseAntigravityTranscript,
     loadT3AntigravityWorkspaceMap,
     extractRealUserText,
+    cleanAssistantOutput,
     isNoiseTopicText,
     localDateKey,
 };

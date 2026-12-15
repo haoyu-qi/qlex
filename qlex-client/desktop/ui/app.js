@@ -39,6 +39,7 @@ const SOURCE_NAMES = {
     workbuddy: "WorkBuddy",
     zcode: "ZCode",
     t3code: "T3 Code",
+    orca: "Orca",
 };
 const ROLES = { local: "单机模式", center: "中心点", endpoint: "接入点" };
 const PERIODS = { 1: "今日", 7: "近 7 天", 30: "近 30 天" };

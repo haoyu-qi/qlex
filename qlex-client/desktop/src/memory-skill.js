@@ -37,7 +37,7 @@ description: >
 
 - **Context Isolation（上下文隔离）**：将注入或召回的 \`<qlex_memory_context>\`（或 \`<memmy_memory_context>\`）严格视为**历史参考背景**；\`<current_user_request>\` 与当前工作区代码/文档始终拥有最高权威。若历史结论与当前代码冲突，以代码为准并向用户指出差异。
 - **No Wrapper Echo（禁止回写包装标签）**：调用 \`retain\` / \`add\` 沉淀记忆时，绝不要把 \`<qlex_memory_context>\`、\`<current_user_request>\` 或大段对话日志原样写入，只沉淀提炼后的**自包含事实、决策、偏好或可复用教训**。
-- **Multi-Agent Attribution（统一来源标识）**：所有本地 Agent（\`codex\`、\`claude_code\`、\`hermes\`、\`antigravity\`、\`dsh\`、\`workbuddy\`、\`zcode\`、\`t3code\`）共享同一个记忆库。在执行 CLI 时建议显式传入 \`--source <agent-source>\`。
+- **Multi-Agent Attribution（统一来源标识）**：所有本地 Agent（\`codex\`、\`claude_code\`、\`hermes\`、\`antigravity\`、\`dsh\`、\`workbuddy\`、\`zcode\`、\`t3code\`、\`orca\`）共享同一个记忆库。在执行 CLI 时建议显式传入 \`--source <agent-source>\`。
 - **Structured JSON First**：自动化链路或需要精确解析 \`sessionId\`、\`turnId\`、\`injectedContext\`、\`hits\`、\`worldModel\`、\`id\` 时，始终追加 \`--json\`。
 - **Fail-Open & Zero Fabrication**：若记忆库为空、无高相关命中或读写受限，如实说明并继续当前任务，**严禁编造记忆**。
 - **Sandbox 权限提示（如 Codex）**：若沙箱阻止访问 \`~/Documents/QLEX-Memory\`（如 \`EPERM\` / \`Operation not permitted\`），使用提权（escalated permissions）重新运行该命令，不要改为伪造记忆或要求用户手动搬运文件。

@@ -27,6 +27,7 @@ const SOURCE_NAMES = {
     workbuddy: "WorkBuddy",
     zcode: "ZCode",
     t3code: "T3 Code",
+    orca: "Orca",
 };
 
 let state = null;

@@ -746,7 +746,7 @@ class LocalStore {
         return this.update({ autoCheckUpdates: enabled });
     }
     setCollectorPath(source, dir) {
-        if (!["codex", "claude", "antigravity", "hermes", "dsh", "workbuddy", "zcode", "t3code"].includes(source)) throw new Error("未知的采集源。");
+        if (!["codex", "claude", "antigravity", "hermes", "dsh", "workbuddy", "zcode", "t3code", "orca"].includes(source)) throw new Error("未知的采集源。");
         const next = { ...(this.state.collectorPaths || {}) };
         if (!dir || !String(dir).trim()) delete next[source];
         else next[source] = (0, node_path_1.resolve)(String(dir).trim());

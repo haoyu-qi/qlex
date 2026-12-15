@@ -134,6 +134,7 @@ const SOURCE_NAMES = {
     workbuddy: "WorkBuddy",
     zcode: "ZCode",
     t3code: "T3 Code",
+    orca: "Orca",
     user: "User",
     agent: "Agent",
     system: "System",
@@ -4714,7 +4715,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
 
         // 2. Shell, noise & bogus auto-reflection hygiene sweep
         if (cleanNoise) {
-            const LOG_SOURCES = new Set(["codex", "claude", "hermes", "antigravity", "dsh", "workbuddy", "zcode", "t3code"]);
+            const LOG_SOURCES = new Set(["codex", "claude", "hermes", "antigravity", "dsh", "workbuddy", "zcode", "t3code", "orca"]);
             const seenSysReflectionKeys = new Set();
 
             // 2a. Clean collector-sourced raw chat shells, URL/file/wrapper noise, and bogus collector observations

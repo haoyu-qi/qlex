@@ -146,7 +146,10 @@ try {
             prerelease: true,
             draft: false,
             html_url: "https://github.com/haoyu-qi/qlex/releases/tag/v0.6.0-beta.2",
-            assets: [{ name: "QLEX-0.2.0-beta.2-macOS-arm64.pkg", browser_download_url: "https://example.invalid/pkg", size: 1234 }],
+            assets: [
+                { name: "QLEX-0.2.0-beta.2-macOS-arm64.pkg", browser_download_url: "https://example.invalid/pkg", size: 1234 },
+                { name: "QLEX-0.2.0-beta.2-Windows-x64-Setup.exe", browser_download_url: "https://example.invalid/exe", size: 1234 },
+            ],
         },
         {
             tag_name: "v0.5.0",
@@ -154,7 +157,10 @@ try {
             prerelease: false,
             draft: false,
             html_url: "https://github.com/haoyu-qi/qlex/releases/tag/v0.5.0",
-            assets: [{ name: "QLEX-0.1.9-macOS-arm64.pkg", browser_download_url: "https://example.invalid/old", size: 1000 }],
+            assets: [
+                { name: "QLEX-0.1.9-macOS-arm64.pkg", browser_download_url: "https://example.invalid/old", size: 1000 },
+                { name: "QLEX-0.1.9-Windows-x64-Setup.exe", browser_download_url: "https://example.invalid/old-exe", size: 1000 },
+            ],
         },
     ];
     let notified = null;
@@ -176,7 +182,9 @@ try {
     const crypto = await import("node:crypto");
     const updCacheDir = path.join(tmpHome, "upd-cache");
     fs.mkdirSync(updCacheDir, { recursive: true });
-    const fakePkgName = "QLEX-0.3.0-beta.99-macOS-arm64.pkg";
+    const fakePkgName = process.platform === "win32"
+        ? "QLEX-0.3.0-beta.99-Windows-x64-Setup.exe"
+        : "QLEX-0.3.0-beta.99-macOS-arm64.pkg";
     const fakePkgBytes = Buffer.from("QLEX-FAKE-PKG-CONTENT-FOR-HASH-CHECK");
     const fakePkgSha = crypto.createHash("sha256").update(fakePkgBytes).digest("hex");
     fs.writeFileSync(path.join(updCacheDir, fakePkgName), fakePkgBytes);
