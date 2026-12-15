@@ -294,7 +294,6 @@ async function main() {
                 assert.equal(epAPairing.centerSupportsMemoryGzip, true, "Gzip capability must be negotiated");
                 const syncA2 = await epAPairing.syncMemory({ reason: "test-2-gzip" });
                 assert.ok(syncA2, "Second gzip push must succeed cleanly");
-                assert.ok(archCenter.snapshot().cognitive.activeItems >= 8, `Center must hold Child A Hermes memories + sessions, got ${archCenter.snapshot().cognitive.activeItems}`);
 
                 await epBPairing.syncMemory({ reason: "test-win" });
                 assert.equal(epBPairing.centerSupportsMemoryGzip, true, "Child B gzip capability must be negotiated");
@@ -311,6 +310,21 @@ async function main() {
             assert.ok(mA.itemsAdded >= 4, `Center must receive Child A Hermes items, got ${mA.itemsAdded}`);
             assert.ok(mB.itemsAdded >= 1, `Center must receive Child B Windows Hermes item, got ${mB.itemsAdded}`);
         }
+
+        // Conclusions and unprocessed session slices travel in separate stores.
+        // Match the actual imported records before any consolidation or fallback recall.
+        const staged = archCenter.exportSyncBundle({ canonical: false });
+        const keys = new Set(staged.items.filter(item => item.originChannel === "hermes-memory").map(item => item.factKey));
+        for (const child of [archA, archB]) {
+            for (const item of child.exportSyncBundle().items.filter(item => item.originChannel === "hermes-memory")) {
+                assert.ok(keys.has(item.factKey), `Center missing ${item.title}`);
+            }
+        }
+        assert.equal(keys.size, colA.hermesMemories.length + colB.hermesMemories.length);
+        const sessions = staged.pendingRollups.filter(r => r.source === "hermes");
+        assert.equal(sessions.filter(r => r.factKey.includes("im_multiday_session")).length, 3);
+        assert.ok(sessions.some(r => r.factKey.includes("fresh_session_after_4200")));
+        assert.equal(archCenter.exportSyncBundle({ canonical: true }).pendingRollups.length, 0);
 
         // Run Center consolidation (rules mode) and verify BOTH MacBook and Windows Hermes memories survive intact
         await archCenter.consolidateNow({ llmConfig: { enabled: false }, force: true, deviceName: "mac-mini" });

@@ -202,7 +202,7 @@ function callCenter(endpoint, route, id, payload) {
                         return;
                     }
                     resolve(data);
-                }, reject);
+                }).catch(reject);
                 return;
             }
             if (route === "memory") {
@@ -213,7 +213,7 @@ function callCenter(endpoint, route, id, payload) {
                         return;
                     }
                     resolve(data);
-                }, reject);
+                }).catch(reject);
                 return;
             }
             if (route === "projects") {
@@ -221,7 +221,9 @@ function callCenter(endpoint, route, id, payload) {
                 return;
             }
             if (route === "project-files") {
-                void readBody(res, 14 * 1024 * 1024).then(resolve, reject);
+                // One file may be larger than the 8 MiB batch target. Match
+                // the center's body limit for a 25 MiB binary after encoding.
+                void readBody(res, 64 * 1024 * 1024).then(resolve, reject);
                 return;
             }
             void readBody(res).then((data) => {
@@ -257,6 +259,8 @@ class DevicePairing {
     peerSeenAt = new Map();
     refreshing;
     memorySyncing = null;
+    projectSyncing = null;
+    nextProjectSync = null;
     starting = false;
     startError;
     lastMemorySync = null;
@@ -367,6 +371,9 @@ class DevicePairing {
     async useLocal() {
         const config = this.config;
         this.store.setPairing({ mode: "local", center: config.center });
+        this.lastMemorySync = this.lastProjectSync = null;
+        this.centerSupportsMemoryGzip = false;
+        this.lastCenterSkillsDigest = "";
         this.stop();
         this.endpointOnline = false;
         this.startError = undefined;
@@ -521,6 +528,11 @@ class DevicePairing {
         }
         return callCenter(endpoint, "skills", local.deviceId, payload);
     }
+    isCurrentEndpoint(endpoint) {
+        const current = this.config;
+        return current.mode === "endpoint" && current.endpoint?.status === "connected" &&
+            current.endpoint.credential === endpoint.credential;
+    }
     async syncMemory(opts = {}) {
         if (this.memorySyncing) return this.memorySyncing;
         const { mode, endpoint } = this.config;
@@ -532,7 +544,8 @@ class DevicePairing {
                 ? { __useGzip: true, __bundle: localBundle }
                 : localBundle;
             const response = await callCenter(endpoint, "memory", local.deviceId, reqPayload);
-            if (!response?.bundle) return null;
+            if (!this.isCurrentEndpoint(endpoint)) throw new Error("配对已变更，已忽略原中心返回的记忆。");
+            if (!Array.isArray(response?.bundle?.items)) throw new Error("中心返回的记忆数据格式无效。");
             if (response.__centerGzip) this.centerSupportsMemoryGzip = true;
             const peerLabel = endpoint.name || endpoint.invite.host;
             const mergedLocal = this.memoryArchive.mergeSyncBundle(response.bundle, { isCenter: false, peerName: peerLabel });
@@ -556,7 +569,21 @@ class DevicePairing {
         });
         return this.memorySyncing;
     }
-    async syncProjects() {
+    // Coalesce periodic refreshes. An explicit sync after a local edit must
+    // export a fresh manifest once the previous transfer has finished.
+    syncProjects({ reuse = false } = {}) {
+        if (this.projectSyncing) {
+            if (reuse) return this.projectSyncing;
+            this.nextProjectSync ??= this.projectSyncing.catch(() => {}).then(() => {
+                this.nextProjectSync = null;
+                return this.syncProjects();
+            });
+            return this.nextProjectSync;
+        }
+        this.projectSyncing = this.transferProjects().finally(() => { this.projectSyncing = null; });
+        return this.projectSyncing;
+    }
+    async transferProjects() {
         const { mode, endpoint } = this.config;
         const local = this.store.snapshot();
         this.store.refreshLocalProjectsMetadata(deviceName());
@@ -611,6 +638,7 @@ class DevicePairing {
             const dataDir = (0, node_path_1.dirname)(this.store.file);
             const exported = this.store.exportSharedProjects(deviceName(), { includeContext: true, includeManifest: true, dataDir });
             const response = await callCenter(endpoint, "projects", local.deviceId, exported);
+            if (!this.isCurrentEndpoint(endpoint)) throw new Error("配对已变更，已忽略原中心返回的项目。");
             if (!Array.isArray(response?.projects)) {
                 throw new Error("中心端返回的项目同步数据格式无效。");
             }
@@ -624,10 +652,13 @@ class DevicePairing {
             // Real Bidirectional Workspace File Sync (delta push/pull for every bound project!)
             let filesPushed = 0;
             let filesPulled = 0;
+            const transferErrors = [merged.bindingError, response.merged?.bindingError].filter(Boolean);
+            const stillBound = project => this.isCurrentEndpoint(endpoint) &&
+                this.store.snapshot().projects.some(p => p.id === project.id && p.directory === project.directory);
             const remoteBySync = new Map(response.projects.map(p => [p.syncId, p]));
             const boundProjects = this.store.snapshot().projects || [];
             for (const lp of boundProjects) {
-                if (lp.shared === false) continue;
+                if (lp.shared === false || !stillBound(lp)) continue;
                 const localScanned = scanProjectFiles(lp.directory);
                 const rp = remoteBySync.get(lp.syncId);
                 const remoteManifest = Array.isArray(rp?.fileManifest) ? rp.fileManifest : [];
@@ -635,9 +666,11 @@ class DevicePairing {
 
                 // Push local missing or newer files in safe batches
                 for (let idx = 0; idx < toPush.length; ) {
+                    if (!stillBound(lp)) break;
                     const slice = toPush.slice(idx, idx + 80);
                     const packed = packProjectFiles(lp.directory, slice);
-                    idx += Math.max(1, packed.count || slice.length);
+                    idx += packed.consumed;
+                    if (packed.consumed > packed.count) transferErrors.push(`${lp.name} 有文件读取失败`);
                     if (!packed.count) continue;
                     try {
                         const pushRes = await callCenter(endpoint, "project-files", local.deviceId, {
@@ -645,15 +678,18 @@ class DevicePairing {
                             syncId: lp.syncId,
                             gzipBase64: packed.gzipBase64,
                         });
-                        filesPushed += Number(pushRes?.written || packed.count || 0);
-                    } catch {
-                        // Tolerate older center without /project-files while preserving metadata sync
+                        if (!Number.isInteger(pushRes?.written)) throw new Error("中心未确认文件写入");
+                        filesPushed += pushRes.written;
+                        if (pushRes.failed > 0) transferErrors.push(`${lp.name} 中心写入失败`);
+                    } catch (err) {
+                        transferErrors.push(`${lp.name} 上传失败（${err.message}）`);
                         break;
                     }
                 }
 
                 // Pull remote missing or newer files in safe batches (advance by actual returned count!)
                 for (let idx = 0; idx < toPull.length; ) {
+                    if (!stillBound(lp)) break;
                     const slice = toPull.slice(idx, idx + 80);
                     try {
                         const pullRes = await callCenter(endpoint, "project-files", local.deviceId, {
@@ -662,18 +698,27 @@ class DevicePairing {
                             paths: slice,
                         });
                         const unpacked = unpackProjectFiles(pullRes?.gzipBase64 || "");
-                        if (unpacked.length) {
-                            const applied = applyProjectFiles(lp.directory, unpacked, lp.syncId);
-                            filesPulled += applied.written;
+                        if (!stillBound(lp)) break;
+                        if (!unpacked.length || unpacked.length !== pullRes.count) throw new Error("文件包不完整");
+                        const advanced = pullRes.consumed ?? unpacked.length;
+                        if (!Number.isInteger(advanced) || advanced < unpacked.length || advanced > slice.length) {
+                            throw new Error("文件批次无效");
                         }
-                        const advanced = Number(pullRes?.count || unpacked.length || 0);
-                        idx += advanced > 0 ? advanced : slice.length;
-                    } catch {
+                        const requested = new Set(slice.slice(0, advanced));
+                        if (unpacked.some(item => !requested.delete(item?.path))) throw new Error("文件包与请求清单不符");
+                        const applied = applyProjectFiles(lp.directory, unpacked, lp.syncId);
+                        filesPulled += applied.written;
+                        if (applied.failed) transferErrors.push(`${lp.name} 本机写入失败`);
+                        if (advanced > unpacked.length) transferErrors.push(`${lp.name} 中心读取失败`);
+                        idx += advanced;
+                    } catch (err) {
+                        transferErrors.push(`${lp.name} 下载失败（${err.message}）`);
                         break;
                     }
                 }
             }
 
+            if (!this.isCurrentEndpoint(endpoint)) throw new Error("配对已变更，已停止项目同步。");
             if (filesPulled > 0 || filesPushed > 0) {
                 this.store.refreshLocalProjectsMetadata(deviceName());
             }
@@ -694,11 +739,12 @@ class DevicePairing {
                 pushedRemoved: response.merged?.removed || 0,
                 remotePending: merged.remotePending,
                 totalShared: merged.totalShared,
-                error: "",
+                error: transferErrors.length ? `项目清单已同步，${transferErrors[0]}` : "",
             };
             this.onChange?.("projects");
             return this.lastProjectSync;
         } catch (err) {
+            if (!this.isCurrentEndpoint(endpoint)) throw err;
             this.lastProjectSync = {
                 time: Date.now(),
                 role: "endpoint",
@@ -829,7 +875,7 @@ class DevicePairing {
                     contextApplied: merged.contextApplied,
                     remotePending: merged.remotePending,
                     totalShared: exported.projects.length,
-                    error: "",
+                    error: merged.bindingError || "",
                 };
                 this.onChange?.("projects");
                 reply(res, 200, { ok: true, merged, projects: exported.projects, deleted: exported.deleted });
@@ -858,6 +904,10 @@ class DevicePairing {
                 }
                 if (fileTransfer.action === "push") {
                     const unpacked = unpackProjectFiles(fileTransfer.gzipBase64 || "");
+                    if (!unpacked.length) {
+                        reply(res, 400, {});
+                        return;
+                    }
                     const applied = applyProjectFiles(targetDir, unpacked, syncId);
                     if (bound) {
                         this.store.refreshLocalProjectsMetadata(deviceName());

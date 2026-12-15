@@ -177,6 +177,7 @@ function render() {
     healthScore.dataset.countFmt = "raw";
     healthScore.textContent = String(health.score);
     healthLabel.textContent = health.label;
+    mbSyncTopBtn.title = syncSt.detail || "立即同步";
     mbSyncTopBtn.disabled = syncSt.phase === "syncing" || busy;
     mbSyncTopBtn.textContent = syncSt.phase === "syncing" ? "⟳ 同步中" : "⟳ 同步";
 
@@ -353,7 +354,7 @@ function render() {
     // 2. 双向同步卡片
     const syncTagClass = syncSt.phase === "synced" ? "ok" : syncSt.phase === "syncing" ? "blue" : syncSt.phase === "error" ? "err" : "warn";
     const syncTimeText = fmtShortTime(syncSt.time);
-    const syncMetricText = syncSt.phase === "syncing" ? "同步中" : syncSt.phase === "synced" ? "正常" : syncSt.phase === "conflict" ? `冲突 ${sk.conflicts}` : "待同步";
+    const syncMetricText = syncSt.phase === "syncing" ? "同步中" : syncSt.phase === "synced" ? "正常" : syncSt.label || "待同步";
 
     // 3. 认知记忆卡片
     const memRatio = Math.max(8, Math.min(100, mem.compressionRatio || 0));
@@ -390,7 +391,7 @@ function render() {
         <div class="mb-card-sub" title="${esc(nodeSub)}">${esc(nodeSub)}</div>
       </div>
 
-      <div class="mb-card" data-action="sync-now">
+      <div class="mb-card" data-action="sync-now" title="${esc(syncSt.detail || "")}">
         <div class="mb-card-head">
           <span class="mb-card-title"><i class="dot live" style="background:var(--orange)"></i>双向同步</span>
           <span class="mb-tag ${syncTagClass}">${esc(syncTimeText)}</span>
@@ -539,14 +540,20 @@ function render() {
 async function runBusy(fn) {
     if (busy) return;
     busy = true;
+    mbSyncTopBtn.disabled = true;
     try {
         const next = await fn();
         if (next && next.version) state = next;
         else if (next?.state) state = next.state;
         else state = await window.qlex.getState();
-        render();
+    } catch (err) {
+        if (state) {
+            const detail = String(err?.message || err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "");
+            state = { ...state, syncStatus: { ...state.syncStatus, phase: "error", label: "操作失败", detail } };
+        }
     } finally {
         busy = false;
+        render();
     }
 }
 

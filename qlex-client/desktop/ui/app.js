@@ -2574,6 +2574,7 @@ function renderSettingsStage() {
 
           <div class="card">
             <div class="card-head"><span class="card-title">窗口、侧边吸附与自动化</span></div>
+            ${state.runtime === "tauri" ? '<div class="muted-note">当前 Tauri 版暂不支持侧边吸附。</div>' : `
             <div class="settings-row">
               <span class="settings-label">侧边吸附位置</span>
               <select id="edgeDockSelect" class="glass-select" style="width:168px">
@@ -2588,7 +2589,7 @@ function renderSettingsStage() {
                 <option value="autoHide" ${state.edgeDockMode !== "always" ? "selected" : ""}>鼠标悬浮弹出</option>
                 <option value="always" ${state.edgeDockMode === "always" ? "selected" : ""}>始终停靠显示</option>
               </select>
-            </div>
+            </div>`}
             <div class="settings-row"><span class="settings-label">自动同步本机 Skills</span><input id="skillSyncInput" class="settings-switch" type="checkbox" ${state.skillSyncEnabled ? "checked" : ""} /></div>
             <div class="settings-row"><span class="settings-label">每日/周/月记忆自动压缩</span><input id="memoryAutoInput" class="settings-switch" type="checkbox" ${state.memoryAutoCompress !== false ? "checked" : ""} /></div>
             <div class="settings-row"><span class="settings-label">窗口置顶显示</span><input id="alwaysOnTopInput" class="settings-switch" type="checkbox" ${a.alwaysOnTop ? "checked" : ""} /></div>
@@ -2762,7 +2763,16 @@ async function runAction(btn, fn, { goToSection = null, success = "", lane = "",
         if (goToSection) activeSection = goToSection;
         if (state?.pairing?.mode !== "local") joining = false;
         render();
-        if (success) notify(success);
+        if (key === "sync") {
+            const status = state?.syncStatus;
+            if (status?.phase === "synced") {
+                notify(state.pairing.mode === "local" ? "本机同步完成" : "同步完成");
+            } else {
+                notify(status?.detail || status?.label || "同步尚未完成", 5000);
+            }
+        } else if (key === "update" && state?.updater?.phase === "error") {
+            notify(state.updater.error || "更新未完成");
+        } else if (success) notify(success);
     } catch (err) {
         notify(String(err?.message || err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ""));
     } finally {
@@ -2808,7 +2818,7 @@ maxButton?.addEventListener("click", async () => {
 });
 pinButton.addEventListener("click", () => void runAction(pinButton, () => window.qlex.togglePinWindow()));
 rolePill.addEventListener("click", () => { activeSection = "link"; render(); });
-syncStatusBtn.addEventListener("click", () => void runAction(syncStatusBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…", success: "双向同步与归档完成" }));
+syncStatusBtn.addEventListener("click", () => void runAction(syncStatusBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…" }));
 updatePillBtn.addEventListener("click", () => {
     const ph = state?.updater?.phase;
     if (ph === "ready") void runAction(updatePillBtn, () => window.qlex.updateInstall());
@@ -2830,15 +2840,15 @@ document.addEventListener("click", (event) => {
                 void runAction(actionBtn, () => window.qlex.joinCenter(code), { goToSection: "link" });
             } else void runAction(actionBtn, () => window.qlex.configureLocal(), { goToSection: "overview" });
         } else if (act === "sync-now") {
-            void runAction(actionBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…", success: "双向同步与归档完成" });
+            void runAction(actionBtn, () => window.qlex.syncNow(), { lane: "sync", pendingNotice: "正在后台执行全量双向同步…" });
         } else if (act === "sync-local-skills") {
             void runAction(actionBtn, async () => {
                 const next = await window.qlex.syncLocalSkills();
                 const sk = next?.skills || {};
-                if (next?.pairing?.mode === "endpoint") {
+                if (next?.pairing?.mode === "endpoint" && next.pairing.online && next.pairing.endpoint?.status === "connected" && next.skillSyncEnabled) {
                     notify(`本机与中心 Skills 双向对齐完成（拉取 +${sk.remotePulled || 0} / 推送 +${sk.remotePushed || 0}${sk.conflicts ? ` · 待仲裁冲突 ${sk.conflicts}` : ""}）`);
                 } else {
-                    notify("本机 9 工具 Skills 已完成对齐");
+                    notify(sk.conflicts ? `本机技能仍有 ${sk.conflicts} 项冲突` : "本机技能已对齐");
                 }
                 return next;
             }, { lane: "skills", pendingNotice: "正在后台对齐多工具 Skills…" });
@@ -2859,8 +2869,8 @@ document.addEventListener("click", (event) => {
             memoryRetainOpen = true;
             render();
             document.querySelector("#retainContentInput")?.focus();
-        } else if (act === "open-skill-backup-dir") void window.qlex.openSkillBackupDir();
-        else if (act === "open-skill-dir") void window.qlex.openSkillDir(actionBtn.dataset.ns || "agents");
+        } else if (act === "open-skill-backup-dir") void runAction(actionBtn, () => window.qlex.openSkillBackupDir(), { lane: "open" });
+        else if (act === "open-skill-dir") void runAction(actionBtn, () => window.qlex.openSkillDir(actionBtn.dataset.ns || "agents"), { lane: "open" });
         else if (act === "sync-memory-now") {
             void runAction(actionBtn, async () => {
                 const res = await window.qlex.syncMemoryNow();
@@ -2871,7 +2881,9 @@ document.addEventListener("click", (event) => {
             void runAction(actionBtn, async () => {
                 const res = await window.qlex.syncProjectsNow();
                 const r = res.remote;
-                if (r?.role === "endpoint") {
+                if (r?.error) {
+                    notify(r.error, 5000);
+                } else if (r?.role === "endpoint") {
                     const parts = [`共 ${r.totalShared || 0} 个共享项目`];
                     if (r.added) parts.push(`新增 ${r.added}`);
                     if (r.updated) parts.push(`更新 ${r.updated}`);
@@ -3030,31 +3042,31 @@ document.addEventListener("click", (event) => {
             });
         } else if (act === "clear-memory-llm-key") {
             void runAction(actionBtn, () => window.qlex.setMemoryLlmConfig({ clearApiKey: true }), { success: "已清除保存的 API Key" });
-        } else if (act === "open-memory-dir") void window.qlex.openMemoryDir();
-        else if (act === "choose-memory-dir") void runAction(actionBtn, () => window.qlex.chooseMemoryDir(), { success: "记忆归档目录已更新" });
-        else if (act === "open-memory-file") void window.qlex.openMemoryFile(actionBtn.dataset.kind, actionBtn.dataset.key);
+        } else if (act === "open-memory-dir") void runAction(actionBtn, () => window.qlex.openMemoryDir(), { lane: "open" });
+        else if (act === "choose-memory-dir") void runAction(actionBtn, () => window.qlex.chooseMemoryDir());
+        else if (act === "open-memory-file") void runAction(actionBtn, () => window.qlex.openMemoryFile(actionBtn.dataset.kind, actionBtn.dataset.key), { lane: "open" });
         else if (act === "close-memory-preview") { memoryPreview = null; renderEStage(); }
         else if (act === "close-project-detail") { projectDetail = ""; renderXStage(); }
-        else if (act === "refresh-usage") void runAction(actionBtn, () => window.qlex.refreshUsage(), { success: "5 大工具日志已重新采集" });
+        else if (act === "refresh-usage") void runAction(actionBtn, () => window.qlex.refreshUsage(), { success: "本机用量已刷新" });
         else if (act === "tailscale-scan") void runAction(actionBtn, () => window.qlex.tailscaleScan(), { success: "Tailscale 与局域网扫描完成" });
         else if (act === "tailscale-start-embedded") void runAction(actionBtn, () => window.qlex.tailscaleStartEmbedded({}), { success: "已启动内嵌 Tailscale tsnet SDK" });
         else if (act === "tailscale-stop-embedded") void runAction(actionBtn, () => window.qlex.tailscaleStopEmbedded(), { success: "已停止内嵌 tsnet SDK" });
-        else if (act === "tailscale-open-auth") void window.qlex.tailscaleOpenAuth();
+        else if (act === "tailscale-open-auth") void runAction(actionBtn, () => window.qlex.tailscaleOpenAuth(), { lane: "open" });
         else if (act === "update-check") void runAction(actionBtn, () => window.qlex.updateCheck(true), { success: "更新检查完成" });
         else if (act === "update-download") void runAction(actionBtn, () => window.qlex.updateDownload(), { success: "更新下载并校验完成，点击「更新并重启」生效" });
         else if (act === "update-install") void runAction(actionBtn, () => window.qlex.updateInstall());
-        else if (act === "update-open-release") void window.qlex.updateOpenRelease();
-        else if (act === "open-dashboard-trends") void window.qlex.openDashboard("trends");
-        else if (act === "add-project") void runAction(actionBtn, () => window.qlex.chooseProject(), { success: "项目已登记并同步至对端" });
-        else if (act === "open-project-sync-dir") void window.qlex.openProjectSyncDir();
-        else if (act === "choose-project-sync-dir") void runAction(actionBtn, () => window.qlex.chooseProjectSyncDir(), { success: "同步项目保存目录已更新" });
+        else if (act === "update-open-release") void runAction(actionBtn, () => window.qlex.updateOpenRelease(), { lane: "open" });
+        else if (act === "open-dashboard-trends") void runAction(actionBtn, () => window.qlex.openDashboard("trends"), { lane: "open" });
+        else if (act === "add-project") void runAction(actionBtn, () => window.qlex.chooseProject());
+        else if (act === "open-project-sync-dir") void runAction(actionBtn, () => window.qlex.openProjectSyncDir(), { lane: "open" });
+        else if (act === "choose-project-sync-dir") void runAction(actionBtn, () => window.qlex.chooseProjectSyncDir());
         else if (act === "toggle-auto-save-projects") {
             const nextVal = state?.autoSaveSyncedProjects === false;
             void runAction(actionBtn, () => window.qlex.setAutoSaveProjects(nextVal), {
                 success: nextVal ? "已开启自动落盘：远端新项目将自动保存到同步目录" : "已切换为手动选择目录绑定",
             });
         }
-        else if (act === "add-discovered-project") void runAction(actionBtn, () => window.qlex.addDiscoveredProject(actionBtn.dataset.directory), { success: "已登记项目并触发跨端同步" });
+        else if (act === "add-discovered-project") void runAction(actionBtn, () => window.qlex.addDiscoveredProject(actionBtn.dataset.directory), { success: "已登记项目" });
         else if (act === "open-discovered-project") void runAction(actionBtn, () => window.qlex.openDiscoveredProject(actionBtn.dataset.directory));
         else if (act === "open-project") void runAction(actionBtn, () => window.qlex.openProject(actionBtn.dataset.id));
         else if (act === "rename-project") { editingProject = actionBtn.dataset.id; renderXStage(); document.querySelector("#projectRenameInput")?.focus(); }
@@ -3079,13 +3091,13 @@ document.addEventListener("click", (event) => {
 
     const autoBindBtn = target.closest("[data-auto-bind-sync]");
     if (autoBindBtn && state) {
-        void runAction(autoBindBtn, () => window.qlex.bindRemoteProject(autoBindBtn.dataset.autoBindSync, autoBindBtn.dataset.autoBindDir), { success: "已自动绑定匹配目录并完成跨端同步" });
+        void runAction(autoBindBtn, () => window.qlex.bindRemoteProject(autoBindBtn.dataset.autoBindSync, autoBindBtn.dataset.autoBindDir), { success: "已绑定项目目录" });
         return;
     }
 
     const bindBtn = target.closest("[data-bind-remote-project]");
     if (bindBtn && state) {
-        void runAction(bindBtn, () => window.qlex.bindRemoteProject(bindBtn.dataset.bindRemoteProject), { success: "已将跨端共享项目绑定到本机目录" });
+        void runAction(bindBtn, () => window.qlex.bindRemoteProject(bindBtn.dataset.bindRemoteProject));
         return;
     }
 
@@ -3648,9 +3660,9 @@ setInterval(async () => {
         const next = await window.qlex.refreshPairing();
         if (!pendingLanes.has("pairing") && JSON.stringify(state.pairing) !== JSON.stringify(next.pairing)) {
             state = next;
-    if (state?.appearance && localWinBackdrop && !state.appearance.winBackdrop) {
-        state.appearance.winBackdrop = localWinBackdrop;
-    }
+            if (state?.appearance && localWinBackdrop && !state.appearance.winBackdrop) {
+                state.appearance.winBackdrop = localWinBackdrop;
+            }
             render();
         }
     } catch { /* ignore */ }

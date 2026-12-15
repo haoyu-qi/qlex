@@ -73,10 +73,10 @@ function normalizeBounds(raw) {
     const height = Number(raw.height);
     if (!Number.isFinite(width) || !Number.isFinite(height)) return undefined;
     const bounds = {
-        width: Math.max(280, Math.min(1800, Math.round(width))),
-        height: Math.max(380, Math.min(1400, Math.round(height))),
+        width: Math.max(880, Math.min(2200, Math.round(width))),
+        height: Math.max(620, Math.min(1500, Math.round(height))),
     };
-    if (Number.isFinite(Number(raw.x)) && Number.isFinite(Number(raw.y))) {
+    if (raw.x != null && raw.y != null && Number.isFinite(Number(raw.x)) && Number.isFinite(Number(raw.y))) {
         bounds.x = Math.round(Number(raw.x));
         bounds.y = Math.round(Number(raw.y));
     }
@@ -113,15 +113,19 @@ function allocateProjectSubdir(baseDir, name, syncId, usedDirs = new Set()) {
     const root = (0, node_path_1.resolve)(baseDir || defaultProjectsDir());
     (0, node_fs_1.mkdirSync)(root, { recursive: true, mode: 0o755 });
     const baseName = safeProjectFolderName(name, syncId);
-    let candidate = (0, node_path_1.join)(root, baseName);
-    let idx = 2;
-    while (usedDirs.has(candidate)) {
-        candidate = (0, node_path_1.join)(root, `${baseName}-${idx}`);
-        idx++;
+    // A directory outside the project registry may contain unrelated work.
+    // Reserve an unused path atomically, including on case-insensitive disks.
+    for (let idx = 1; ; idx++) {
+        const candidate = (0, node_path_1.join)(root, idx === 1 ? baseName : `${baseName}-${idx}`);
+        if (usedDirs.has(candidate)) continue;
+        try {
+            (0, node_fs_1.mkdirSync)(candidate, { mode: 0o755 });
+            usedDirs.add(candidate);
+            return candidate;
+        } catch (error) {
+            if (error.code !== "EEXIST") throw error;
+        }
     }
-    (0, node_fs_1.mkdirSync)(candidate, { recursive: true, mode: 0o755 });
-    usedDirs.add(candidate);
-    return candidate;
 }
 
 function projectSyncSlug(name) {
@@ -167,9 +171,22 @@ function normalizeProjects(list) {
     }));
 }
 
+function indexProjectBindings(projects) {
+    const bindings = new Map();
+    for (const project of projects) {
+        // Old profiles may contain two different directories with the same
+        // syncId. Do not discard one through Map.set or guess its remote ID.
+        if (bindings.has(project.syncId)) {
+            throw new Error(`项目「${project.name}」有重复的同步 ID，请核对目录，移出重复项后重新登记。`);
+        }
+        bindings.set(project.syncId, { ...project });
+    }
+    return bindings;
+}
+
 function normalizeRemoteProjects(list) {
     if (!Array.isArray(list)) return [];
-    return list.filter(p => p && typeof p.syncId === "string" && typeof p.name === "string").map(p => ({
+    return list.filter(p => p && typeof p.syncId === "string" && p.syncId.trim() && typeof p.name === "string").map(p => ({
         syncId: p.syncId.trim(),
         name: p.name.trim().slice(0, 120),
         originDevice: typeof p.originDevice === "string" ? p.originDevice.slice(0, 100) : "",
@@ -248,6 +265,7 @@ class LocalStore {
                 ...value,
                 edgeDock: ["off", "left", "right"].includes(value.edgeDock) ? value.edgeDock : "off",
                 edgeDockMode: VALID_DOCK_MODES.has(value.edgeDockMode) ? value.edgeDockMode : "autoHide",
+                skillSyncEnabled: value.skillSyncEnabled === true,
                 localSkillNamespaces: normalizeSkillNamespaces(value.localSkillNamespaces),
                 skillSyncPolicy: normalizeSkillSyncPolicy(value.skillSyncPolicy),
                 memoryArchiveDir: typeof value.memoryArchiveDir === "string" && value.memoryArchiveDir.trim()
@@ -288,6 +306,7 @@ class LocalStore {
         return this.update({ configured: true });
     }
     setKeepRunning(keepRunning) {
+        if (typeof keepRunning !== "boolean") throw new Error("无效的后台运行设置。");
         return this.update({ keepRunning });
     }
     setPairing(pairing) {
@@ -310,7 +329,14 @@ class LocalStore {
             return this.snapshot();
         }
         const name = (0, node_path_1.basename)(normalized);
-        const resolvedSyncId = syncId || `proj_${projectSyncSlug(name)}`;
+        let resolvedSyncId = syncId || `proj_${projectSyncSlug(name)}`;
+        // The merge maps are keyed by syncId. Distinct local paths with the
+        // same basename must not collapse into one project on the next sync.
+        if (this.state.projects.some(project => project.syncId === resolvedSyncId) ||
+            (!syncId && this.state.remoteProjects.some(project => project.syncId === resolvedSyncId))) {
+            if (syncId) throw new Error("此项目已绑定其他目录。");
+            resolvedSyncId += "_" + (0, node_crypto_1.randomUUID)();
+        }
         const meta = inspectWorkspace(normalized, { includeContent: false });
         const selfName = (0, node_os_1.hostname)();
         const now = Date.now();
@@ -336,7 +362,7 @@ class LocalStore {
         return this.update({ projects: [...this.state.projects, project], remoteProjects, deletedProjects });
     }
     refreshLocalProjectsMetadata(originDevice = (0, node_os_1.hostname)()) {
-        const projects = (this.state.projects || []).map(p => {
+        const projects = [...indexProjectBindings(this.state.projects).values()].map(p => {
             const meta = inspectWorkspace(p.directory, { includeContent: false });
             if (!meta.exists) return p;
             const devices = normalizeSyncedDevices([
@@ -358,6 +384,7 @@ class LocalStore {
         return this.update({ projects });
     }
     exportSharedProjects(originDevice = (0, node_os_1.hostname)(), { includeContext = true, includeManifest = false, dataDir = (0, node_path_1.dirname)(this.file) } = {}) {
+        const localBySync = indexProjectBindings(this.state.projects);
         const map = new Map();
         for (const r of this.state.remoteProjects || []) {
             const mirrorScanned = dataDir ? scanProjectFiles(getProjectMirrorDir(dataDir, r.syncId)) : { files: [], fileCount: 0, totalBytes: 0 };
@@ -377,7 +404,7 @@ class LocalStore {
                 syncedDevices: normalizeSyncedDevices(r.syncedDevices),
             });
         }
-        for (const p of this.state.projects || []) {
+        for (const p of localBySync.values()) {
             if (p.shared === false) continue;
             const meta = inspectWorkspace(p.directory, { includeContent: includeContext, includeManifest });
             const syncedDevices = normalizeSyncedDevices([
@@ -414,7 +441,7 @@ class LocalStore {
             ? normalizeDeletedProjects(incomingPayload.deleted)
             : [];
 
-        const localBySync = new Map((this.state.projects || []).map(p => [p.syncId, { ...p }]));
+        const localBySync = indexProjectBindings(this.state.projects);
         const remoteBySync = new Map((this.state.remoteProjects || []).map(r => [r.syncId, { ...r }]));
         const deletedBySync = new Map(normalizeDeletedProjects(this.state.deletedProjects).map(d => [d.syncId, d]));
         const usedDirs = new Set([...localBySync.values()].map(p => p.directory));
@@ -424,6 +451,7 @@ class LocalStore {
         let removed = 0;
         let contextApplied = 0;
         let autoBound = 0;
+        let bindingError = "";
         const now = Date.now();
         const selfName = (0, node_os_1.hostname)();
 
@@ -497,7 +525,8 @@ class LocalStore {
                 try {
                     const targetDir = allocateProjectSubdir(autoBindDir, inc.name, inc.syncId, usedDirs);
                     if (dataDir) {
-                        materializeMirrorToDirectory(dataDir, inc.syncId, targetDir, backupRoot);
+                        const restored = materializeMirrorToDirectory(dataDir, inc.syncId, targetDir, backupRoot);
+                        if (restored.failed) bindingError ||= `项目「${inc.name}」有 ${restored.failed} 个缓存文件未能恢复。`;
                     }
                     if (applyContext && Array.isArray(inc.contextFiles) && inc.contextFiles.length) {
                         const ctxRes = applyWorkspaceContext(targetDir, inc.contextFiles, inc.syncId, backupRoot);
@@ -528,8 +557,9 @@ class LocalStore {
                     added++;
                     autoBound++;
                     continue;
-                } catch {
-                    // Fallback to pending remoteProjects if auto-folder allocation fails
+                } catch (error) {
+                    // Retain the pending remote project so the user can choose a directory.
+                    bindingError ||= `项目「${inc.name}」未能自动保存（${error.message}）`;
                 }
             }
 
@@ -561,6 +591,7 @@ class LocalStore {
             removed,
             contextApplied,
             autoBound,
+            bindingError,
             remotePending: remoteBySync.size,
             totalShared: localBySync.size + remoteBySync.size,
         };
@@ -568,15 +599,20 @@ class LocalStore {
     bindRemoteProject(syncId, directory, { backupRoot, dataDir = (0, node_path_1.dirname)(this.file) } = {}) {
         const remote = (this.state.remoteProjects || []).find(r => r.syncId === syncId);
         if (!remote) throw new Error("该远端共享项目已不存在或已完成绑定。");
+        if (this.state.projects.some(p => p.syncId === syncId)) throw new Error("此项目已绑定其他目录。");
         const usedDirs = new Set((this.state.projects || []).map(p => p.directory));
-        const resolvedDir = (!directory || directory === "__default__")
+        const useDefault = !directory || directory === "__default__";
+        const resolvedDir = useDefault
             ? allocateProjectSubdir(this.state.projectSyncDir || defaultProjectsDir(), remote.name, remote.syncId, usedDirs)
             : (0, node_path_1.resolve)(directory);
-        let next = this.addProject(resolvedDir, remote.syncId);
-        // 1. Materialize any Center-mirrored workspace files into the newly bound local directory
+        if (!useDefault && usedDirs.has(resolvedDir)) throw new Error("该目录已绑定其他项目，请选择新的目录。");
+        if (!(0, node_path_1.basename)(resolvedDir)) throw new Error("文件系统根目录不能绑定为项目。");
+        // Preserve the pending binding when a mirror file cannot be restored.
         if (dataDir) {
-            materializeMirrorToDirectory(dataDir, remote.syncId, resolvedDir, backupRoot);
+            const restored = materializeMirrorToDirectory(dataDir, remote.syncId, resolvedDir, backupRoot);
+            if (restored.failed) throw new Error(`有 ${restored.failed} 个缓存文件未能恢复，请检查目录后重试。`);
         }
+        const next = this.addProject(resolvedDir, remote.syncId);
         // 2. Apply any carried workspace AI context files from the remote project safely
         if (Array.isArray(remote.contextFiles) && remote.contextFiles.length) {
             applyWorkspaceContext(resolvedDir, remote.contextFiles, remote.syncId, backupRoot);
@@ -643,7 +679,8 @@ class LocalStore {
         if (typeof dir !== "string" || !dir.trim()) throw new Error("无效的记忆归档目录。");
         const normalized = (0, node_path_1.resolve)(dir.trim());
         if (!(0, node_path_1.basename)(normalized)) throw new Error("请选择有效的文件夹路径。");
-        return this.update({ memoryArchiveDir: normalized });
+        if (normalized === this.state.memoryArchiveDir) return this.snapshot();
+        return this.update({ memoryArchiveDir: normalized, lastDailySettleDate: "" });
     }
     setMemoryAutoCompress(enabled) {
         if (typeof enabled !== "boolean") throw new Error("无效的记忆自动压缩设置。");
@@ -733,12 +770,14 @@ class LocalStore {
     }
     removeProject(id) {
         const project = this.projectById(id);
+        const projects = this.state.projects.filter(entry => entry.id !== project.id);
+        if (projects.some(entry => entry.syncId === project.syncId)) return this.update({ projects });
         const deletedProjects = normalizeDeletedProjects([
             ...(this.state.deletedProjects || []),
             { syncId: project.syncId, deletedAt: Date.now(), originDevice: (0, node_os_1.hostname)() },
         ]);
         return this.update({
-            projects: this.state.projects.filter((entry) => entry.id !== project.id),
+            projects,
             remoteProjects: (this.state.remoteProjects || []).filter((entry) => entry.syncId !== project.syncId),
             deletedProjects,
         });

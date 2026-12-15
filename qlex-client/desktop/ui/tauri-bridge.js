@@ -20,35 +20,41 @@
 
     function listenEvent(eventName, fn) {
         if (typeof fn !== "function") return () => {};
-        const tauriListen = tauri && tauri.event && tauri.event.listen;
-        if (typeof tauriListen === "function") {
-            const unlistenPromise = tauriListen(eventName, (ev) => fn(ev ? ev.payload : undefined));
-            return () => {
-                Promise.resolve(unlistenPromise)
-                    .then((unlisten) => {
-                        if (typeof unlisten === "function") unlisten();
-                    })
-                    .catch(() => {});
-            };
-        }
-        if (internals && typeof internals.transformCallback === "function") {
-            const handlerId = internals.transformCallback((ev) => fn(ev ? ev.payload : undefined));
-            const unlistenPromise = invoke("plugin:event|listen", {
+        let active = true;
+        const handle = event => { if (active) fn(event?.payload); };
+        let handlerId;
+        async function subscribe() {
+            if (typeof tauri?.event?.listen === "function") {
+                return tauri.event.listen(eventName, handle);
+            }
+            if (typeof internals?.transformCallback !== "function") return;
+            handlerId = internals.transformCallback(handle);
+            const eventId = await invoke("plugin:event|listen", {
                 event: eventName,
                 target: { kind: "Any" },
                 handler: handlerId,
-            }).then((eventId) => () => invoke("plugin:event|unlisten", { event: eventName, eventId }))
-              .catch(() => {});
-            return () => {
-                Promise.resolve(unlistenPromise)
-                    .then((unlisten) => {
-                        if (typeof unlisten === "function") unlisten();
-                    })
-                    .catch(() => {});
-            };
+            });
+            return () => invoke("plugin:event|unlisten", { event: eventName, eventId });
         }
-        return () => {};
+        function release() {
+            if (handlerId !== undefined) internals.unregisterCallback?.(handlerId);
+            handlerId = undefined;
+        }
+        const ready = subscribe().catch(error => {
+            release();
+            console.warn("QLEX event subscription failed", eventName, error);
+        });
+        return () => {
+            if (!active) return;
+            active = false;
+            void ready.then(unlisten => unlisten?.())
+                .catch(error => console.warn("QLEX event cleanup failed", eventName, error))
+                .finally(release);
+        };
     }
+
+    // The Rust shell does not create an Edge Dock window yet.
+    const dockUnavailable = () => Promise.reject(new Error("当前 Tauri 版暂不支持侧边吸附。"));
 
     window.qlex = {
         // Core state & navigation
@@ -82,11 +88,11 @@
         onDashboardTab: (fn) => listenEvent("qlex://dashboard-tab", fn),
 
         // Edge Dock (hover-to-reveal autoHide / always)
-        setEdgeDock: (side) => bridge("qlex:set-edge-dock", side),
-        setEdgeDockMode: (mode) => bridge("qlex:set-edge-dock-mode", mode),
+        setEdgeDock: dockUnavailable,
+        setEdgeDockMode: dockUnavailable,
         dockState: () => bridge("qlex:dock-state"),
-        dockPin: (item) => bridge("qlex:dock-pin", item),
-        dockDismiss: () => bridge("qlex:dock-dismiss"),
+        dockPin: dockUnavailable,
+        dockDismiss: dockUnavailable,
         dockSyncNow: () => invoke("qlex_sync_now").then(() => bridge("qlex:dock-state")),
         dockCompressMemory: () => bridge("qlex:compress-memory").then(() => bridge("qlex:dock-state")),
         onDockPresentation: (handler) => listenEvent("qlex://dock-presentation", handler),

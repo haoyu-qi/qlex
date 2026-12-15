@@ -1113,7 +1113,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         const selected = enabledNamespaces.filter(ns => Object.hasOwn(roots, ns));
         if (selected.length < 2) {
             scanLocal(selected, policy);
-            state = { ...state, phase: "ready", localSynced: 0, localTime: Date.now() };
+            state = { ...state, phase: "ready", error: null, localSynced: 0, localTime: Date.now() };
             return state;
         }
         state = { ...state, phase: "syncing" };
@@ -1160,6 +1160,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         state = {
             ...state,
             phase: totalConflicts > 0 ? "conflict" : "ready",
+            error: null,
             localSynced: installed,
             conflicts: totalConflicts,
             localTime: Date.now(),
@@ -1174,7 +1175,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         const selected = enabledNamespaces.filter(ns => Object.hasOwn(roots, ns));
         if (selected.length < 2) {
             if (!skipFinalScan) await scanLocalAsync(selected, policy);
-            state = { ...state, phase: "ready", localSynced: 0, localTime: Date.now() };
+            state = { ...state, phase: "ready", error: null, localSynced: 0, localTime: Date.now() };
             return state;
         }
         state = { ...state, phase: "syncing" };
@@ -1234,6 +1235,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         state = {
             ...state,
             phase: totalConflicts > 0 ? "conflict" : "ready",
+            error: null,
             localSynced: installed,
             conflicts: totalConflicts,
             localTime: Date.now(),
@@ -1465,7 +1467,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
 
             const response = await pairing.requestSkills();
             if (!response || (!Array.isArray(response.canonical) && !Array.isArray(response.items))) {
-                state = { ...state, phase: "center-disabled" };
+                state = { ...state, phase: "center-disabled", error: "中心未启用技能同步" };
                 await scanLocalAsync(targets, policy);
                 return state;
             }
@@ -1499,6 +1501,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
 
             let pulled = 0;
             let pushed = 0;
+            const failed = [];
             const remoteConflictDetails = [];
             const sessionDir = path.join(backupRoot, backupStamp());
 
@@ -1517,13 +1520,15 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                         endpointAddr: endpoint.address,
                     });
                     if (res.outcome === "installed") pulled++;
+                    else if (res.outcome === "skipped") failed.push(name);
                 } else if (!cItem && lItem) {
                     // Case B: Only on Endpoint -> Push to Center (Center fans out across its tools)
                     try {
                         const res = await pushSkillToCenter(pairing, name, lItem.namespace, { force: false });
                         if (res?.outcome === "installed") pushed++;
+                        else if (res?.outcome === "skipped") failed.push(name);
                     } catch (err) {
-                        // Older Center without push handler (HTTP 400/404): skip gracefully
+                        failed.push(name);
                         console.warn(`QLEX push skill ${name} skipped:`, err?.message || err);
                     }
                 } else if (cItem && lItem) {
@@ -1569,11 +1574,14 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                             endpointAddr: endpoint.address,
                         });
                         if (res.outcome === "installed" || res.outcome === "same") pulled++;
+                        else failed.push(name);
                     } else if (action === "push") {
                         try {
                             const res = await pushSkillToCenter(pairing, name, lItem.namespace, { force: true });
                             if (res?.outcome === "installed" || res?.outcome === "same") pushed++;
+                            else failed.push(name);
                         } catch (err) {
+                            failed.push(name);
                             console.warn(`QLEX push skill ${name} failed:`, err?.message || err);
                         }
                     } else {
@@ -1605,6 +1613,8 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
 
             state = {
                 ...state,
+                phase: "ready",
+                error: null,
                 remoteConflictDetails,
                 remoteConflicts: remoteConflictDetails.length,
                 remotePulled: pulled,
@@ -1614,9 +1624,10 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                 time: Date.now(),
             };
             await scanLocalAsync(targets, policy);
+            if (failed.length) throw new Error(`${failed.length} 项技能传输未完成（${failed.slice(0, 3).join("、")}）`);
             return state;
-        })().catch(() => {
-            state = { ...state, phase: "error" };
+        })().catch(err => {
+            state = { ...state, phase: "error", error: err?.message || "技能同步失败" };
             return state;
         }).finally(() => { if (running === runPromise) running = undefined; });
         running = runPromise;

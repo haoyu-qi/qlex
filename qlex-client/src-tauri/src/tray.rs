@@ -7,7 +7,7 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager,
+    AppHandle, Manager,
 };
 
 pub fn setup_tray(
@@ -16,7 +16,13 @@ pub fn setup_tray(
     bridge: Arc<BridgeManager>,
     last_tray_rect: Arc<Mutex<Option<tauri::Rect>>>,
 ) -> tauri::Result<()> {
-    let open_mb = MenuItem::with_id(app, "open_menubar", "打开菜单栏状态面板", true, None::<&str>)?;
+    let open_mb = MenuItem::with_id(
+        app,
+        "open_menubar",
+        "打开菜单栏状态面板",
+        true,
+        None::<&str>,
+    )?;
     let open_main = MenuItem::with_id(app, "open_main", "打开 QLEX 主窗口", true, None::<&str>)?;
     let open_dash = MenuItem::with_id(app, "open_dash", "打开用量大屏看板", true, None::<&str>)?;
     let sync_now = MenuItem::with_id(app, "sync_now", "立即双向同步", true, None::<&str>)?;
@@ -75,37 +81,26 @@ pub fn setup_tray(
             }
             "open_main" => show_main_window(app_handle, &store_menu),
             "open_dash" => open_dashboard_window(app_handle, &store_menu, "activity"),
-            "sync_now" => {
+            "sync_now" | "check_update" => {
                 let b = Arc::clone(&bridge_menu);
-                let ah = app_handle.clone();
+                let (method, params) = if event.id.as_ref() == "sync_now" {
+                    ("qlex:sync-now", None)
+                } else {
+                    ("qlex:update-check", Some(json!(true)))
+                };
                 tauri::async_runtime::spawn(async move {
-                    if let Ok(state) = b.call("qlex:sync-now", None).await {
-                        let _ = ah.emit("qlex://state-changed", &state);
-                    }
-                });
-            }
-            "check_update" => {
-                let b = Arc::clone(&bridge_menu);
-                let ah = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Ok(state) = b.call("qlex:update-check", Some(json!(true))).await {
-                        let _ = ah.emit("qlex://state-changed", &state);
+                    // The daemon emits state changes while executing the command.
+                    if let Err(err) = b.call(method, params).await {
+                        eprintln!("QLEX {method}: {err}");
                     }
                 });
             }
             "toggle_pin" => {
-                let next_pin = !store_menu.appearance().always_on_top;
-                if let Ok(next_app) = store_menu.update_appearance(&json!({"alwaysOnTop": next_pin})) {
-                    crate::window::apply_all_materials(app_handle, &next_app);
-                }
                 let b = Arc::clone(&bridge_menu);
                 let ah = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Ok(state) = b
-                        .call("qlex:update-appearance", Some(json!({"alwaysOnTop": next_pin})))
-                        .await
-                    {
-                        let _ = ah.emit("qlex://state-changed", &state);
+                    if let Err(err) = crate::commands::save_appearance(&ah, &b, None).await {
+                        eprintln!("QLEX toggle pin: {err}");
                     }
                 });
             }

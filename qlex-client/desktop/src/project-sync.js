@@ -12,7 +12,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { homedir } = require("node:os");
 
 const CONTEXT_FILENAMES = ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".qlex-context.md", "TODO.md", "TASKS.md", "PLAN.md"];
@@ -54,7 +54,7 @@ function safeProjectFolderName(name, syncId = "project") {
         .trim()
         .slice(0, 80);
     if (cleaned && cleaned !== "." && cleaned !== "..") return cleaned;
-    return String(syncId || "project").replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]+/g, "_").slice(0, 64) || "project";
+    return String(syncId || "project").replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]+/g, "_").replace(/^\.+/, "").slice(0, 64) || "project";
 }
 
 function normalizeGitRemote(url) {
@@ -277,18 +277,47 @@ function diffFileManifests(localFiles = [], remoteFiles = []) {
     return { toPull, toPush };
 }
 
-function packProjectFiles(directory, relPaths = [], { maxBatchBytes = MAX_TRANSFER_BATCH_BYTES } = {}) {
+// Ignore linked subdirectories just as scanProjectFiles does. A missing
+// component is allowed for downloads to a previously empty project.
+function hasLinkedParent(root, relative) {
+    let current = root;
+    for (const segment of relative.split("/").slice(0, -1)) {
+        current = path.join(current, segment);
+        try {
+            if (!fs.lstatSync(current).isDirectory()) return true;
+        } catch (error) {
+            return error.code !== "ENOENT";
+        }
+    }
+    return false;
+}
+
+function syncFolderKey(syncId) {
+    const id = String(syncId || "project");
+    // Preserve ordinary IDs. Lossy replacement alone maps e.g. proj_云传
+    // and proj_灵镜 to the same path, including on case-insensitive disks.
+    if (/^[a-z0-9][a-z0-9._-]{0,126}[a-z0-9_-]$/.test(id)) return id;
+    const digest = createHash("sha256").update(id).digest("hex");
+    return "id~" + digest;
+}
+
+function readProjectBatch(directory, relPaths, maxBatchBytes) {
     const items = [];
     let totalBytes = 0;
     const baseResolved = path.resolve(directory);
+    let consumed = 0;
     for (const rel of relPaths) {
+        consumed++;
         if (!isSafeRelativePath(rel)) continue;
         const full = path.resolve(baseResolved, ...rel.split("/"));
-        if (!full.startsWith(baseResolved + path.sep)) continue;
+        if (!full.startsWith(baseResolved + path.sep) || hasLinkedParent(baseResolved, rel)) continue;
         try {
             const st = fs.lstatSync(full);
             if (!st.isFile() || st.size > MAX_SINGLE_FILE_BYTES) continue;
-            if (items.length > 0 && totalBytes + st.size > maxBatchBytes) break;
+            if (items.length > 0 && totalBytes + st.size > maxBatchBytes) {
+                consumed--;
+                break;
+            }
             const buf = fs.readFileSync(full);
             const hash = createHash("sha256").update(buf).digest("hex");
             totalBytes += buf.length;
@@ -304,15 +333,19 @@ function packProjectFiles(directory, relPaths = [], { maxBatchBytes = MAX_TRANSF
             // Skip unreadable
         }
     }
+    return { items, consumed, totalBytes };
+}
+
+function packProjectFiles(directory, relPaths = [], { maxBatchBytes = MAX_TRANSFER_BATCH_BYTES } = {}) {
+    const { items, consumed, totalBytes } = readProjectBatch(directory, relPaths, maxBatchBytes);
     const gz = zlib.gzipSync(Buffer.from(JSON.stringify(items), "utf8")).toString("base64");
-    return { gzipBase64: gz, count: items.length, totalBytes };
+    return { gzipBase64: gz, count: items.length, consumed, totalBytes };
 }
 
 function unpackProjectFiles(gzipBase64) {
     if (typeof gzipBase64 !== "string" || !gzipBase64) return [];
     try {
-        const raw = zlib.gunzipSync(Buffer.from(gzipBase64, "base64"));
-        if (raw.length > 48 * 1024 * 1024) return [];
+        const raw = zlib.gunzipSync(Buffer.from(gzipBase64, "base64"), { maxOutputLength: 48 * 1024 * 1024 });
         const parsed = JSON.parse(raw.toString("utf8"));
         return Array.isArray(parsed) ? parsed : [];
     } catch {
@@ -322,7 +355,7 @@ function unpackProjectFiles(gzipBase64) {
 
 function applyProjectFiles(directory, incomingFiles = [], syncId = "project", backupRoot = path.join(homedir(), ".qlex-skill-backups", "projects")) {
     if (!directory || !Array.isArray(incomingFiles) || !incomingFiles.length) {
-        return { written: 0, backedUp: 0, skipped: 0, totalBytes: 0 };
+        return { written: 0, backedUp: 0, skipped: 0, failed: 0, totalBytes: 0 };
     }
     const baseResolved = path.resolve(directory);
     fs.mkdirSync(baseResolved, { recursive: true, mode: 0o755 });
@@ -330,27 +363,32 @@ function applyProjectFiles(directory, incomingFiles = [], syncId = "project", ba
     let written = 0;
     let backedUp = 0;
     let skipped = 0;
+    let failed = 0;
     let totalBytes = 0;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const safeSync = String(syncId || "project").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safeSync = syncFolderKey(syncId);
 
     for (const rf of incomingFiles) {
         if (!rf || !isSafeRelativePath(rf.path) || typeof rf.data !== "string") {
+            failed++;
             skipped++;
             continue;
         }
         const target = path.resolve(baseResolved, ...rf.path.split("/"));
-        if (!target.startsWith(baseResolved + path.sep)) {
+        if (!target.startsWith(baseResolved + path.sep) || hasLinkedParent(baseResolved, rf.path)) {
+            failed++;
             skipped++;
             continue;
         }
         const buf = Buffer.from(rf.data, "base64");
         if (buf.length > MAX_SINGLE_FILE_BYTES) {
+            failed++;
             skipped++;
             continue;
         }
         const remoteHash = createHash("sha256").update(buf).digest("hex");
         if (rf.hash && rf.hash !== remoteHash) {
+            failed++;
             skipped++;
             continue;
         }
@@ -361,13 +399,20 @@ function applyProjectFiles(directory, incomingFiles = [], syncId = "project", ba
         let localMtime = 0;
         try {
             const st = fs.lstatSync(target);
-            if (st.isFile()) {
-                localExists = true;
-                localMtime = Math.round(st.mtimeMs);
-                localHash = createHash("sha256").update(fs.readFileSync(target)).digest("hex");
+            if (!st.isFile()) {
+                failed++;
+                skipped++;
+                continue;
             }
-        } catch {
-            localExists = false;
+            localExists = true;
+            localMtime = Math.round(st.mtimeMs);
+            localHash = createHash("sha256").update(fs.readFileSync(target)).digest("hex");
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                failed++;
+                skipped++;
+                continue;
+            }
         }
 
         if (localExists && localHash === remoteHash) {
@@ -385,13 +430,17 @@ function applyProjectFiles(directory, incomingFiles = [], syncId = "project", ba
                 fs.mkdirSync(path.dirname(bPath), { recursive: true, mode: 0o700 });
                 fs.copyFileSync(target, bPath);
                 backedUp++;
-            } catch { /* best-effort backup */ }
+            } catch {
+                failed++;
+                skipped++;
+                continue;
+            }
         }
 
+        const tmp = path.join(path.dirname(target), `.qlex-tmp-${randomUUID()}`);
         try {
             fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o755 });
-            const tmp = `${target}.qlex-tmp-${process.pid}-${Date.now()}`;
-            fs.writeFileSync(tmp, buf, { mode: rf.executable ? 0o755 : 0o644 });
+            fs.writeFileSync(tmp, buf, { flag: "wx", mode: rf.executable ? 0o755 : 0o644 });
             fs.renameSync(tmp, target);
             if (remoteMtime > 0) {
                 const t = new Date(remoteMtime);
@@ -400,26 +449,35 @@ function applyProjectFiles(directory, incomingFiles = [], syncId = "project", ba
             written++;
             totalBytes += buf.length;
         } catch {
+            try { fs.unlinkSync(tmp); } catch { /* no temporary file */ }
+            failed++;
             skipped++;
         }
     }
 
-    return { written, backedUp, skipped, totalBytes };
+    return { written, backedUp, skipped, failed, totalBytes };
 }
 
 function getProjectMirrorDir(dataDir, syncId) {
-    const safe = String(syncId || "project").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safe = syncFolderKey(syncId);
     return path.join(dataDir, "project-mirror", safe);
 }
 
 function materializeMirrorToDirectory(dataDir, syncId, targetDir, backupRoot) {
-    if (!dataDir || !syncId || !targetDir) return { written: 0, backedUp: 0, skipped: 0, totalBytes: 0 };
+    const totals = { written: 0, backedUp: 0, skipped: 0, failed: 0, totalBytes: 0 };
+    if (!dataDir || !syncId || !targetDir) return totals;
     const mirrorDir = getProjectMirrorDir(dataDir, syncId);
-    const scanned = scanProjectFiles(mirrorDir);
-    if (!scanned.files.length) return { written: 0, backedUp: 0, skipped: 0, totalBytes: 0 };
-    const packed = packProjectFiles(mirrorDir, scanned.files.map(f => f.path), { maxBatchBytes: MAX_PROJECT_TOTAL_BYTES });
-    const files = unpackProjectFiles(packed.gzipBase64);
-    return applyProjectFiles(targetDir, files, syncId, backupRoot);
+    const paths = scanProjectFiles(mirrorDir).files.map(file => file.path);
+    // Do not encode a whole 250 MiB local mirror as a single wire message.
+    // That can exceed the decoder limit even for perfectly valid projects.
+    for (let index = 0; index < paths.length; ) {
+        const { items, consumed } = readProjectBatch(mirrorDir, paths.slice(index, index + 80), MAX_TRANSFER_BATCH_BYTES);
+        const applied = applyProjectFiles(targetDir, items, syncId, backupRoot);
+        for (const key of Object.keys(totals)) totals[key] += applied[key];
+        totals.failed += consumed - items.length;
+        index += consumed;
+    }
+    return totals;
 }
 
 function inspectWorkspace(directory, { includeContent = false, includeManifest = false } = {}) {
@@ -493,14 +551,19 @@ function applyWorkspaceContext(directory, remoteContextFiles, syncId = "project"
         let localMtime = 0;
         try {
             const st = fs.lstatSync(target);
-            if (st.isFile()) {
-                localExists = true;
-                localMtime = Math.round(st.mtimeMs);
-                const cur = fs.readFileSync(target, "utf8");
-                localHash = createHash("sha256").update(cur, "utf8").digest("hex");
+            if (!st.isFile()) {
+                skipped++;
+                continue;
             }
-        } catch {
-            localExists = false;
+            localExists = true;
+            localMtime = Math.round(st.mtimeMs);
+            const cur = fs.readFileSync(target, "utf8");
+            localHash = createHash("sha256").update(cur, "utf8").digest("hex");
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                skipped++;
+                continue;
+            }
         }
 
         if (localExists && localHash === remoteHash) {
@@ -515,11 +578,14 @@ function applyWorkspaceContext(directory, remoteContextFiles, syncId = "project"
         if (localExists) {
             try {
                 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-                const bdir = path.join(backupRoot, syncId.replace(/[^a-zA-Z0-9._-]/g, "_"), stamp);
+                const bdir = path.join(backupRoot, syncFolderKey(syncId), stamp);
                 fs.mkdirSync(bdir, { recursive: true, mode: 0o700 });
                 fs.copyFileSync(target, path.join(bdir, rf.name));
                 backedUp++;
-            } catch { /* best-effort backup */ }
+            } catch {
+                skipped++;
+                continue;
+            }
         }
 
         try {

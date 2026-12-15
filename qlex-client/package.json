@@ -1,19 +1,21 @@
 {
   "name": "qlex",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "QLEX desktop workspace — Center/Endpoint Hub for cross-device Memory Sync, Project Sync, Tailscale NAT traversal, and universal qlex-memory Agent Skill",
   "author": "QLEX",
   "main": "desktop/src/main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test --test-concurrency=1 \"scripts/test-*.mjs\"",
     "smoke": "electron . --qlex-smoke",
     "build:mac": "bash scripts/build-macos-app.sh",
     "build:win": "electron-builder --win nsis zip --x64 --publish never",
     "tauri:prepare": "node scripts/prepare-tauri-dist.mjs",
     "tauri:check": "node scripts/prepare-tauri-dist.mjs && cargo check --manifest-path src-tauri/Cargo.toml",
     "tauri:test": "node scripts/prepare-tauri-dist.mjs && cargo test --manifest-path src-tauri/Cargo.toml",
-    "tauri:dev": "cargo run --manifest-path src-tauri/Cargo.toml",
+    "tauri:smoke": "node scripts/prepare-tauri-dist.mjs && cargo run --manifest-path src-tauri/Cargo.toml --locked -- --qlex-smoke",
+    "tauri:dev": "node scripts/prepare-tauri-dist.mjs && cargo run --manifest-path src-tauri/Cargo.toml",
     "tauri:build": "node scripts/prepare-tauri-dist.mjs && cargo build --release --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {
@@ -68,5 +70,8 @@
       "uninstallerIcon": "docs/assets/brand/icon.ico",
       "artifactName": "QLEX-${version}-Windows-${arch}-Setup.${ext}"
     }
+  },
+  "devDependencies": {
+    "electron": "40.10.2"
   }
 }

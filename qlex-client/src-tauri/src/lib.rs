@@ -1,6 +1,8 @@
 mod bridge;
 mod commands;
 mod diagnostics;
+#[cfg(debug_assertions)]
+mod smoke;
 mod state;
 mod tray;
 mod window;
@@ -12,16 +14,55 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, WindowEvent};
 use window::{apply_window_material, restore_main_bounds};
 
+fn is_smoke() -> bool {
+    cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--qlex-smoke")
+}
+
+// Coalesce move/resize storms without doing file I/O on the UI thread.
+fn observe_bounds(bridge: Arc<BridgeManager>) -> tokio::sync::watch::Sender<WindowBounds> {
+    let (tx, mut rx) = tokio::sync::watch::channel(WindowBounds::default());
+    tauri::async_runtime::spawn(async move {
+        while rx.changed().await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let latest = rx.borrow_and_update().clone().clamped();
+            if let Err(err) = bridge
+                .call("qlex:save-window-bounds", Some(serde_json::json!(latest)))
+                .await
+            {
+                eprintln!("QLEX window bounds: {err}");
+            }
+        }
+    });
+    tx
+}
+
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+#[test]
+fn window_icon_has_one_rgba8_pixel_per_point() {
+    // Creating the context decodes the real configured icon before setup runs.
+    let context = app_context();
+    let icon = context.default_window_icon().expect("QLEX window icon");
+    assert!(icon.width() > 0 && icon.height() > 0);
+    assert_eq!(
+        icon.rgba().len(),
+        (icon.width() * icon.height() * 4) as usize
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(debug_assertions)]
+    let builder = smoke::attach(builder);
+    builder
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("QLEX"));
-            let _ = std::fs::create_dir_all(&data_dir);
-
+            let data_dir = app.path().app_data_dir()?;
+            #[cfg(debug_assertions)]
+            let data_dir = smoke::isolate(app, data_dir)?;
+            std::fs::create_dir_all(&data_dir)?;
             let store = Arc::new(LocalConfigStore::new(data_dir.join("state.json")));
             let resource_dir = app.path().resource_dir().ok();
             let script_path = BridgeManager::resolve_script_path(resource_dir.as_deref());
@@ -42,12 +83,14 @@ pub fn run() {
                 last_tray_rect: Arc::clone(&last_tray_rect),
             });
 
-            if let Err(err) = tray::setup_tray(
+            let tray = tray::setup_tray(
                 app.handle(),
                 Arc::clone(&store),
                 Arc::clone(&bridge),
                 Arc::clone(&last_tray_rect),
-            ) {
+            );
+            let tray_available = tray.is_ok();
+            if let Err(err) = tray {
                 eprintln!("QLEX tray unavailable: {err}");
             }
 
@@ -57,15 +100,21 @@ pub fn run() {
                 let appearance = store.appearance();
                 let _ = main_win.set_always_on_top(appearance.always_on_top);
                 apply_window_material(&main_win, &appearance, false);
-                let _ = main_win.show();
+                if !is_smoke() {
+                    let _ = main_win.show();
+                }
 
+                let bounds_tx = observe_bounds(Arc::clone(&bridge));
                 let store_evt = Arc::clone(&store);
                 let win_evt = main_win.clone();
                 main_win.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
-                        if store_evt.keep_running() {
+                        if tray_available && store_evt.keep_running() {
                             api.prevent_close();
                             let _ = win_evt.hide();
+                        } else {
+                            // Hidden tray windows must not keep the process alive.
+                            win_evt.app_handle().exit(0);
                         }
                     }
                     WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
@@ -77,7 +126,7 @@ pub fn run() {
                                 (win_evt.outer_position(), win_evt.inner_size())
                             {
                                 let sf = win_evt.scale_factor().unwrap_or(1.0);
-                                let _ = store_evt.save_window_bounds(WindowBounds {
+                                let _ = bounds_tx.send(WindowBounds {
                                     x: Some((pos.x as f64 / sf).round() as i32),
                                     y: Some((pos.y as f64 / sf).round() as i32),
                                     width: (size.width as f64 / sf).round() as u32,
@@ -86,8 +135,10 @@ pub fn run() {
                             }
                         }
                         if let Ok(maxed) = win_evt.is_maximized() {
-                            let _ = win_evt
-                                .emit("qlex://maximize-changed", serde_json::json!({ "maximized": maxed }));
+                            let _ = win_evt.emit(
+                                "qlex://maximize-changed",
+                                serde_json::json!({ "maximized": maxed }),
+                            );
                         }
                     }
                     _ => {}
@@ -122,6 +173,6 @@ pub fn run() {
             commands::qlex_native_probe_agents,
             commands::qlex_bridge_call,
         ])
-        .run(tauri::generate_context!())
+        .run(app_context())
         .expect("error while running QLEX Tauri application");
 }

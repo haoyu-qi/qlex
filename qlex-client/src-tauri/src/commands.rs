@@ -1,6 +1,6 @@
 use crate::bridge::BridgeManager;
 use crate::diagnostics::{probe_local_agent_dirs, AgentProbeResult};
-use crate::state::LocalConfigStore;
+use crate::state::{AppearanceConfig, LocalConfigStore};
 use crate::window::{
     apply_all_materials, apply_window_material, open_dashboard_window, position_menubar_window,
     show_main_window, NativeMaterialState,
@@ -35,18 +35,31 @@ pub async fn qlex_native_material(
     Ok(apply_window_material(&win, &appearance, is_dashboard))
 }
 
+// Toggle in LocalStore as a single operation, including tray-initiated changes.
+pub async fn save_appearance(
+    app: &AppHandle,
+    bridge: &BridgeManager,
+    patch: Option<Value>,
+) -> Result<Value, String> {
+    let method = if patch.is_some() {
+        "qlex:update-appearance"
+    } else {
+        "qlex:window-toggle-pin"
+    };
+    let saved = bridge.call(method, patch).await?;
+    let appearance: AppearanceConfig = serde_json::from_value(saved["appearance"].clone())
+        .map_err(|err| format!("无法读取保存后的外观设置: {err}"))?;
+    apply_all_materials(app, &appearance);
+    Ok(saved)
+}
+
 #[tauri::command]
 pub async fn qlex_update_appearance(
     app: AppHandle,
     state: State<'_, AppState>,
     patch: Value,
 ) -> Result<Value, String> {
-    let next_app = state.store.update_appearance(&patch)?;
-    apply_all_materials(&app, &next_app);
-    state
-        .bridge
-        .call("qlex:update-appearance", Some(patch))
-        .await
+    save_appearance(&app, &state.bridge, Some(patch)).await
 }
 
 #[tauri::command]
@@ -73,15 +86,9 @@ pub async fn qlex_window_is_maximized(win: WebviewWindow) -> Result<Value, Strin
 }
 
 #[tauri::command]
-pub async fn qlex_window_close(
-    win: WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    if win.label() == "main" && state.store.keep_running() {
-        win.hide().map_err(|e| e.to_string())
-    } else {
-        win.close().map_err(|e| e.to_string())
-    }
+pub async fn qlex_window_close(win: WebviewWindow) -> Result<(), String> {
+    // The CloseRequested listener owns the keep-running and tray policy.
+    win.close().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -89,14 +96,7 @@ pub async fn qlex_window_toggle_pin(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let next_pin = !state.store.appearance().always_on_top;
-    let patch = json!({ "alwaysOnTop": next_pin });
-    let next_app = state.store.update_appearance(&patch)?;
-    apply_all_materials(&app, &next_app);
-    state
-        .bridge
-        .call("qlex:update-appearance", Some(patch))
-        .await
+    save_appearance(&app, &state.bridge, None).await
 }
 
 #[tauri::command]
@@ -136,7 +136,10 @@ pub async fn qlex_open_main_page(
     }
     show_main_window(&app, &state.store);
     if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.emit("qlex://navigate", page.unwrap_or_else(|| "home".to_string()));
+        let _ = main_win.emit(
+            "qlex://navigate",
+            page.unwrap_or_else(|| "home".to_string()),
+        );
     }
     state.bridge.call("qlex:state", None).await
 }
@@ -180,10 +183,17 @@ pub async fn qlex_native_probe_agents() -> Result<Vec<AgentProbeResult>, String>
 
 #[tauri::command]
 pub async fn qlex_bridge_call(
+    win: WebviewWindow,
     state: State<'_, AppState>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
+    if !matches!(win.label(), "main" | "menubar")
+        && !(win.label() == "dashboard"
+            && matches!(method.as_str(), "qlex:usage-period" | "qlex:refresh-usage"))
+    {
+        return Err("此窗口不能执行该操作。".into());
+    }
     // Intercept OS-native interactions so Rust handles dialogs, clipboard, and shell opening directly.
     match method.as_str() {
         "qlex:choose-memory-dir" => {
@@ -238,7 +248,10 @@ pub async fn qlex_bridge_call(
             if !direct_dir.is_empty() {
                 return state
                     .bridge
-                    .call("qlex:bind-remote-project", Some(json!({ "syncId": sync_id, "directory": direct_dir })))
+                    .call(
+                        "qlex:bind-suggested-project",
+                        Some(json!({ "syncId": sync_id, "directory": direct_dir })),
+                    )
                     .await;
             }
             if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
@@ -253,7 +266,11 @@ pub async fn qlex_bridge_call(
             return state.bridge.call("qlex:state", None).await;
         }
         "qlex:remove-project" => {
-            let id = params.as_ref().and_then(Value::as_str).unwrap_or("").to_string();
+            let id = params
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let proj = state
                 .bridge
                 .call("qlex:project-by-id", Some(Value::String(id.clone())))
@@ -271,7 +288,10 @@ pub async fn qlex_bridge_call(
                 .show()
                 .await;
             if matches!(answer, rfd::MessageDialogResult::Custom(ref s) if s == "移出列表")
-                || matches!(answer, rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes)
+                || matches!(
+                    answer,
+                    rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes
+                )
             {
                 return state
                     .bridge
@@ -283,65 +303,53 @@ pub async fn qlex_bridge_call(
         "qlex:create-invite" | "qlex:copy-invite" => {
             let res = state.bridge.call(&method, params).await?;
             if let Some(code) = res.get("code").and_then(Value::as_str) {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(code.to_string());
-                }
+                arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(code.to_string()))
+                    .map_err(|e| format!("无法复制邀请码: {e}"))?;
             }
             Ok(res.get("state").cloned().unwrap_or(res))
         }
-        "qlex:open-memory-dir" => {
+        "qlex:open-memory-dir"
+        | "qlex:open-project-sync-dir"
+        | "qlex:open-skill-backup-dir"
+        | "qlex:open-skill-dir" => {
             let st = state.bridge.call("qlex:state", None).await?;
-            if let Some(dir) = st.get("memoryArchiveDir").and_then(Value::as_str) {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = open::that(dir);
-            }
+            let location = match method.as_str() {
+                "qlex:open-memory-dir" => st.get("memoryArchiveDir"),
+                "qlex:open-project-sync-dir" => st.get("projectSyncDir"),
+                "qlex:open-skill-backup-dir" => st.pointer("/skills/backupRoot"),
+                _ => {
+                    let ns = params.as_ref().and_then(Value::as_str).unwrap_or("agents");
+                    st.pointer("/skills/namespaces")
+                        .and_then(|map| map.get(ns))
+                        .and_then(|item| item.get("path"))
+                }
+            };
+            let dir = location
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.is_empty())
+                .ok_or("未找到指定目录。")?;
+            std::fs::create_dir_all(dir).map_err(|err| format!("无法创建目录（{err}）"))?;
+            open::that(dir).map_err(|err| format!("无法打开目录（{err}）"))?;
             Ok(st)
         }
-        "qlex:open-project-sync-dir" => {
-            let st = state.bridge.call("qlex:state", None).await?;
-            if let Some(dir) = st.get("projectSyncDir").and_then(Value::as_str) {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = open::that(dir);
+        "qlex:open-memory-file" | "qlex:open-project" | "qlex:open-discovered-project" => {
+            let (lookup, field) = match method.as_str() {
+                "qlex:open-memory-file" => ("qlex:read-memory-archive", "/mdPath"),
+                "qlex:open-project" => ("qlex:project-by-id", "/directory"),
+                _ => ("qlex:discovered-project-dir", ""),
+            };
+            let result = state.bridge.call(lookup, params).await?;
+            let path = result
+                .pointer(field)
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .ok_or("未找到指定文件或目录。")?;
+            if field != "/mdPath" && !std::path::Path::new(path).is_dir() {
+                return Err("无法访问目录，请检查目录位置或磁盘连接。".into());
             }
-            Ok(st)
-        }
-        "qlex:open-skill-backup-dir" => {
-            let st = state.bridge.call("qlex:state", None).await?;
-            if let Some(dir) = st.pointer("/skills/backupRoot").and_then(Value::as_str) {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = open::that(dir);
-            }
-            Ok(st)
-        }
-        "qlex:open-skill-dir" => {
-            let ns = params.as_ref().and_then(Value::as_str).unwrap_or("agents");
-            let st = state.bridge.call("qlex:state", None).await?;
-            if let Some(dir) = st.pointer(&format!("/skills/namespaces/{ns}/path")).and_then(Value::as_str) {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = open::that(dir);
-            }
-            Ok(st)
-        }
-        "qlex:open-memory-file" => {
-            let entry = state.bridge.call("qlex:read-memory-archive", params).await?;
-            if let Some(md) = entry.get("mdPath").and_then(Value::as_str) {
-                let _ = open::that(md);
-            }
-            return state.bridge.call("qlex:state", None).await;
-        }
-        "qlex:open-project" => {
-            let proj = state.bridge.call("qlex:project-by-id", params).await?;
-            if let Some(dir) = proj.get("directory").and_then(Value::as_str) {
-                let _ = open::that(dir);
-            }
-            return state.bridge.call("qlex:state", None).await;
-        }
-        "qlex:open-discovered-project" => {
-            let resolved = state.bridge.call("qlex:discovered-project-dir", params).await?;
-            if let Some(dir) = resolved.as_str() {
-                let _ = open::that(dir);
-            }
-            return state.bridge.call("qlex:state", None).await;
+            open::that(path).map_err(|err| format!("无法打开文件或目录（{err}）"))?;
+            state.bridge.call("qlex:state", None).await
         }
         "qlex:tailscale-open-auth" => {
             let st = state.bridge.call("qlex:state", None).await?;
@@ -370,6 +378,14 @@ pub async fn qlex_bridge_call(
             open::that(url).map_err(|e| e.to_string())?;
             Ok(st)
         }
-        _ => state.bridge.call(&method, params).await,
+        _ => {
+            state
+                .bridge
+                .call(
+                    "qlex:renderer-call",
+                    Some(json!({ "method": method, "params": params })),
+                )
+                .await
+        }
     }
 }

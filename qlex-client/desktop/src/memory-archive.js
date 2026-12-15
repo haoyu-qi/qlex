@@ -54,6 +54,7 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         error: null,
     };
     let running = null;
+    let settleRequested = false;
     let consolidating = null;
 
     function loadExistingIndex() {
@@ -61,25 +62,21 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         const saved = readJsonSafe(p.indexFile, null);
         const liveStatus = engine.getStatus();
         const consolidation = engine.getConsolidationStatus();
-        state.archiveDir = p.root;
-        state.cognitive = liveStatus.cognitive;
-        state.consolidation = consolidation;
-        if (saved && saved.items) {
-            state = {
-                ...state,
-                archiveDir: p.root,
-                lastRun: saved.lastRun || 0,
-                rawBytes: saved.rawBytes || 0,
-                compressedBytes: saved.compressedBytes || 0,
-                compressionRatio: saved.compressionRatio || 0,
-                cacheHits: saved.cacheHits || 0,
-                cacheMisses: saved.cacheMisses || 0,
-                counts: saved.counts || { daily: 0, weekly: 0, monthly: 0 },
-                cognitive: liveStatus.cognitive,
-                consolidation,
-                items: saved.items,
-            };
-        }
+        // An empty/new directory must not inherit files or counts from the old one.
+        state = {
+            ...state,
+            archiveDir: p.root,
+            lastRun: saved?.lastRun || 0,
+            rawBytes: saved?.rawBytes || 0,
+            compressedBytes: saved?.compressedBytes || 0,
+            compressionRatio: saved?.compressionRatio || 0,
+            cacheHits: saved?.cacheHits || 0,
+            cacheMisses: saved?.cacheMisses || 0,
+            counts: saved?.counts || { daily: 0, weekly: 0, monthly: 0 },
+            cognitive: liveStatus.cognitive,
+            consolidation,
+            items: saved?.items || { daily: [], weekly: [], monthly: [] },
+        };
     }
 
     async function consolidateNow(opts = {}) {
@@ -109,11 +106,14 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
     }
 
     async function compressNow(opts = {}) {
+        // A daily settlement joining a regular compression must also settle
+        // today's archive. All requests before the synchronous pass share it.
+        settleRequested ||= Boolean(opts.settle);
         if (running) return running;
         running = (async () => {
             state = { ...state, phase: "compressing", archiveDir: getArchiveDir(), error: null };
             await new Promise(resolve => setImmediate(resolve));
-            const nextIndex = engine.compressSync(opts);
+            const nextIndex = engine.compressSync({ ...opts, settle: settleRequested });
             state = {
                 ...nextIndex,
                 phase: "ready",
@@ -123,7 +123,7 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         })().catch(err => {
             state = { ...state, phase: "error", error: err?.message || "记忆压缩失败" };
             return state;
-        }).finally(() => { running = null; });
+        }).finally(() => { running = null; settleRequested = false; });
         return running;
     }
 
@@ -268,6 +268,7 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         exportSyncBundle,
         mergeSyncBundle,
         reloadIndex: loadExistingIndex,
+        busy: () => Boolean(running || consolidating),
         snapshot: () => structuredClone(state),
     };
 }

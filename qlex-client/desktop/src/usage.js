@@ -224,6 +224,7 @@ function createUsageCollector({ home = homedir(), env = process.env, run = exec,
             state = {
                 ...state,
                 phase: "ready",
+                error: null,
                 engine: hasExtra ? "native+tokscale" : "native",
                 today,
                 week,

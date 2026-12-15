@@ -2,11 +2,20 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const electron_1 = require("electron");
 
+// Share the same unsubscribe contract as the Tauri adapter. Never return
+// ipcRenderer or forward Electron's event object through the context bridge.
+function subscribe(channel, callback) {
+    if (typeof callback !== "function") return () => {};
+    const listener = (_event, value) => callback(value);
+    electron_1.ipcRenderer.on(channel, listener);
+    return () => { electron_1.ipcRenderer.removeListener(channel, listener); };
+}
+
 electron_1.contextBridge.exposeInMainWorld("qlex", {
     // Core state & navigation
     getState: () => electron_1.ipcRenderer.invoke("qlex:state"),
-    onNavigate: (fn) => electron_1.ipcRenderer.on("qlex:navigate", (_, page) => fn(page)),
-    onStateChanged: (fn) => electron_1.ipcRenderer.on("qlex:state-changed", (_, next) => fn(next)),
+    onNavigate: (fn) => subscribe("qlex:navigate", fn),
+    onStateChanged: (fn) => subscribe("qlex:state-changed", fn),
 
     // Unified sync button with live status
     syncNow: () => electron_1.ipcRenderer.invoke("qlex:sync-now"),
@@ -14,24 +23,24 @@ electron_1.contextBridge.exposeInMainWorld("qlex", {
     // Appearance & native glass material
     updateAppearance: (patch) => electron_1.ipcRenderer.invoke("qlex:update-appearance", patch),
     getNativeMaterial: () => electron_1.ipcRenderer.invoke("qlex:native-material"),
-    onNativeMaterial: (fn) => electron_1.ipcRenderer.on("appearance:nativeMaterial", (_, state) => fn(state)),
+    onNativeMaterial: (fn) => subscribe("appearance:nativeMaterial", fn),
 
     // Window controls (frameless native glass chrome & Win11 caption controls)
     minimizeWindow: () => electron_1.ipcRenderer.invoke("qlex:window-minimize"),
     maximizeWindow: () => electron_1.ipcRenderer.invoke("qlex:window-maximize"),
     isMaximizedWindow: () => electron_1.ipcRenderer.invoke("qlex:window-is-maximized"),
-    onMaximizeChanged: (fn) => electron_1.ipcRenderer.on("qlex:maximize-changed", (_, info) => fn(info)),
+    onMaximizeChanged: (fn) => subscribe("qlex:maximize-changed", fn),
     closeWindow: () => electron_1.ipcRenderer.invoke("qlex:window-close"),
     togglePinWindow: () => electron_1.ipcRenderer.invoke("qlex:window-toggle-pin"),
     setWindowFullscreen: (fullscreen) => electron_1.ipcRenderer.invoke("qlex:window-set-fullscreen", Boolean(fullscreen)),
     getWindowFullscreen: () => electron_1.ipcRenderer.invoke("qlex:window-get-fullscreen"),
-    onFullscreenChanged: (fn) => electron_1.ipcRenderer.on("qlex:fullscreen-changed", (_, info) => fn(info)),
+    onFullscreenChanged: (fn) => subscribe("qlex:fullscreen-changed", fn),
     openMainPage: (page) => electron_1.ipcRenderer.invoke("qlex:open-main-page", page),
     closeMenubarPopover: () => electron_1.ipcRenderer.invoke("qlex:close-menubar-popover"),
     resizeMenubarPopover: (height) => electron_1.ipcRenderer.invoke("qlex:resize-menubar-popover", height),
-    onMenubarShown: (fn) => electron_1.ipcRenderer.on("qlex:menubar-shown", () => fn()),
+    onMenubarShown: (fn) => subscribe("qlex:menubar-shown", fn),
     openDashboard: (tab) => electron_1.ipcRenderer.invoke("qlex:open-dashboard", tab),
-    onDashboardTab: (fn) => electron_1.ipcRenderer.on("qlex:dashboard-tab", (_, tab) => fn(tab)),
+    onDashboardTab: (fn) => subscribe("qlex:dashboard-tab", fn),
 
     // Edge Dock (hover-to-reveal autoHide / always)
     setEdgeDock: (side) => electron_1.ipcRenderer.invoke("qlex:set-edge-dock", side),
@@ -41,7 +50,7 @@ electron_1.contextBridge.exposeInMainWorld("qlex", {
     dockDismiss: () => electron_1.ipcRenderer.invoke("qlex:dock-dismiss"),
     dockSyncNow: () => electron_1.ipcRenderer.invoke("qlex:dock-sync"),
     dockCompressMemory: () => electron_1.ipcRenderer.invoke("qlex:dock-compress-memory"),
-    onDockPresentation: (handler) => electron_1.ipcRenderer.on("qlex:dock-presentation", (_, value) => handler(value)),
+    onDockPresentation: (fn) => subscribe("qlex:dock-presentation", fn),
     dockOpen: (page) => electron_1.ipcRenderer.invoke("qlex:dock-open", page),
 
     // Usage, quotas & collector diagnostics
