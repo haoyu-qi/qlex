@@ -1,5 +1,5 @@
 /**
- * Verifies QLEX Memory Skill v3.6.0 (Memmy-Aligned Upgrade):
+ * Verifies QLEX Memory Skill v3.7.0 (Memmy-Aligned Upgrade):
  *  - L3 World Model 4-dimension profile
  *  - Context-echo wrapper stripping (<qlex_memory_context> / <memmy_memory_context> / <current_user_request>)
  *  - Agent Loop CLI: health, session open/close, turn start/complete, get <id>, resume, add/delete aliases
@@ -26,7 +26,7 @@ const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "qlex-memmy-skill-test-"))
 const memDir = path.join(tmpHome, "QLEX-Memory");
 
 try {
-    assert.equal(MEMORY_SKILL_VERSION, "3.6.0");
+    assert.equal(MEMORY_SKILL_VERSION, "3.7.0");
 
     // 1. Deploy skill across all 9 agent namespaces in isolated temp home
     const res = installMemorySkill({ home: tmpHome });
@@ -53,7 +53,7 @@ try {
     // 2. Health check
     const health = runCli(["health"]);
     assert.equal(health.ok, true);
-    assert.equal(health.skillVersion, "3.6.0");
+    assert.equal(health.skillVersion, "3.7.0");
 
     // 3. Retain with wrapper-echo & secret scrubbing + add alias
     const retained = runCli([
@@ -158,7 +158,7 @@ try {
     const stAfter = getMemorySkillStatus({ home: tmpHome });
     assert.equal(stAfter.upToDateCount, 9);
 
-    console.log("ALL QLEX-MEMORY v3.6.0 (MEMMY-ALIGNED) TESTS PASSED!");
+    console.log("ALL QLEX-MEMORY v3.7.0 (MEMMY-ALIGNED) TESTS PASSED!");
 } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
 }

@@ -187,8 +187,8 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         return engine.graphQuery(opts);
     }
 
-    function browse(uri, level) {
-        return engine.browse(uri, level);
+    function browse(uri, level, opts) {
+        return engine.browse(uri, level, opts);
     }
 
     function forget(id, opts) {
@@ -267,6 +267,17 @@ function createMemoryArchiver({ getArchiveDir, getProjects, getUsageSnapshot, ge
         readEntry,
         exportSyncBundle,
         mergeSyncBundle,
+        indexProjectResources: opts => engine.indexProjectResources?.(opts),
+        assembleContext: opts => engine.assembleContext?.(opts),
+        saveSessionHandoff: opts => engine.saveSessionHandoff?.(opts),
+        readTraces: opts => engine.readTraces?.(opts) || [],
+        listConsolidationDiffs: opts => engine.listConsolidationDiffs?.(opts) || [],
+        proposeSkillRevision: opts => engine.proposeSkillRevision?.(opts),
+        reviewSkillRevision: opts => engine.reviewSkillRevision?.(opts),
+        applyApprovedRevision: opts => engine.applyApprovedRevision?.(opts),
+        rollbackSkillRevision: opts => engine.rollbackSkillRevision?.(opts),
+        listSkillRevisions: opts => engine.listSkillRevisions?.(opts) || [],
+        getSkillVersionHistory: name => engine.getSkillVersionHistory?.(name) || [],
         reloadIndex: loadExistingIndex,
         busy: () => Boolean(running || consolidating),
         snapshot: () => structuredClone(state),

@@ -17,7 +17,7 @@ const {
     EMBEDDING_PROVIDER_PRESETS,
     publicMemoryEmbeddingConfig,
 } = require("./memory-embeddings");
-const { installMemorySkill, getMemorySkillStatus } = require("./memory-skill");
+const { installMemorySkill, getMemorySkillStatus, runMemorySkillDoctor } = require("./memory-skill");
 const { createTailscaleManager } = require("./tailscale");
 const { createUpdater } = require("./updater");
 
@@ -116,7 +116,7 @@ function createDesktopRuntime({
         () => broadcast({ force: true })
     );
 
-    const services = { store, usage, pairing, memoryArchive, skills, tailscale, updater, installSkill, memorySkillStatus, broadcast };
+    const services = { store, usage, pairing, memoryArchive, skills, tailscale, updater, installSkill, memorySkillStatus, runMemorySkillDoctor, broadcast };
     const sync = createSyncService(services);
     const background = createBackgroundServices({ ...services, sync });
     const commands = createClientCommands({ ...services, sync, desktopState, dockState });

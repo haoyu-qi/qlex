@@ -480,7 +480,15 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
         }
     }
 
-    function catalog(policyOverride) {
+    function hasUnapprovedDraft(folder) {
+    try {
+        return fs.existsSync(path.join(folder, ".qlex-draft-pending"));
+    } catch {
+        return false;
+    }
+}
+
+function catalog(policyOverride) {
         const policy = resolvePolicy(policyOverride);
         const markers = readHermesOriginMarkers(home);
         const items = [];
@@ -492,6 +500,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
                 if (items.length >= itemLimit) return items;
                 if (!entry.isDirectory()) continue;
                 if (namespace === "hermes" && markers.categoryDirs.has(entry.name)) continue;
+                if (hasUnapprovedDraft(path.join(root, entry.name))) continue;
                 if (classifySkill(entry.name, markers, policy).excluded) continue;
                 const skill = read(namespace, entry.name, { includeData: false });
                 if (skill) {
@@ -521,6 +530,7 @@ function createSkillSync(dataDir, home = homedir(), options = {}) {
             for (const entry of subdirectories(root)) {
                 if (!entry.isDirectory() || !idPattern.test(entry.name)) continue;
                 if (namespace === "hermes" && markers.categoryDirs.has(entry.name)) continue;
+                if (hasUnapprovedDraft(path.join(root, entry.name))) continue;
                 const cls = classifySkill(entry.name, markers, policy);
                 if (cls.excluded) continue;
                 const skill = read(namespace, entry.name, { includeData: false });

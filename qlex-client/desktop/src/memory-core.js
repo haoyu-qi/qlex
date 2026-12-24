@@ -53,7 +53,12 @@ const hashEmbeddingText = _embeddings?.hashEmbeddingText || ((text, model) => cr
 const embedTexts = _embeddings?.embedTexts
     || (async (_cfg, texts) => ({ model: BUILTIN_EMBEDDING_MODEL, dimensions: 0, vectors: texts.map(() => new Float32Array(0)), totalTokens: 0, degraded: true }));
 
-const ENGINE_VERSION = "3.5.0";
+const { withArchiveWriter, snapshotGuard } = require("./memory-writer.cjs");
+let _contextModule = null;
+try { _contextModule = require("./memory-context.cjs"); } catch { _contextModule = null; }
+let _evolutionModule = null;
+try { _evolutionModule = require("./skill-evolution.cjs"); } catch { _evolutionModule = null; }
+const ENGINE_VERSION = "3.6.0";
 const VALID_BANKS = new Set(["world", "experience", "opinion", "observation", "mental_model"]);
 const VALID_SCOPES = new Set(["user", "project", "agent", "session"]);
 const VALID_LEVELS = new Set(["L0", "L1", "L2"]);
@@ -265,7 +270,7 @@ function writeAtomic(filePath, content) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o755 });
     const tmp = `${filePath}.${randomUUID()}.tmp`;
     try {
-        fs.writeFileSync(tmp, content);
+        fs.writeFileSync(tmp, content, { flush: true, mode: 0o600 });
         fs.renameSync(tmp, filePath);
     } finally {
         fs.rmSync(tmp, { force: true });
@@ -1119,6 +1124,9 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     };
     const queryVectorCache = new Map();
 
+    const write = (work, p = pathsOf()) => withArchiveWriter(p, applyTurnEvent, work);
+    const serialized = fn => (...args) => write(() => fn(...args));
+
     function pathsOf(root = resolveRoot()) {
         return {
             root,
@@ -1252,6 +1260,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     function loadItemStore(p = pathsOf()) {
         const data = readGzJsonSafe(p.itemsStore, null);
         if (data && Array.isArray(data.items)) return data;
+        if (fs.existsSync(p.itemsStore)) throw new Error("结论库不可读，已停止覆盖");
         return { version: 3, updatedAt: 0, items: [] };
     }
 
@@ -1264,6 +1273,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     function loadRollupStore(p = pathsOf()) {
         const data = readGzJsonSafe(p.rollupsStore, null);
         if (data && Array.isArray(data.rollups)) return data;
+        if (fs.existsSync(p.rollupsStore)) throw new Error("原始会话库不可读，已停止覆盖");
         return { version: 1, updatedAt: 0, rollups: [] };
     }
 
@@ -1275,7 +1285,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             const consolidated = store.rollups
                 .filter(r => r.consolidated)
                 .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-            store.rollups = [...unconsolidated, ...consolidated].slice(0, 800);
+            // 800 is a retention target, never a reason to discard pending work.
+            store.rollups = [...unconsolidated, ...consolidated.slice(0, Math.max(0, 800 - unconsolidated.length))];
         }
         return writeGzJson(p.rollupsStore, store);
     }
@@ -1303,7 +1314,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const managedProjects = resolveManagedProjectNames();
         const rawText = scrubSecrets(String(input.l2 || input.content || input.l1 || input.title || "")).trim();
         if (!rawText) return { operation: "SKIP", rollup: null };
-        const project = inferCanonicalProject(input.project, `${input.title || ""}\n${rawText}`, managedProjects);
+        const project = input.preserveProject ? input.project : inferCanonicalProject(input.project, `${input.title || ""}\n${rawText}`, managedProjects);
         const bank = VALID_BANKS.has(input.bank)
             ? input.bank
             : classifyBank(rawText, input.category || "", { allowReflection: false });
@@ -1324,8 +1335,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             originDevice: input.originDevice || "",
         });
         const existing = factKey
-            ? rollupStore.rollups.find(r => r.factKey === factKey)
-            : rollupStore.rollups.find(r => r.title === layers.title && r.l0 === layers.l0);
+            ? rollupStore.rollups.find(r => r.factKey === factKey && (r.project || "") === project)
+            : rollupStore.rollups.find(r => r.title === layers.title && r.l0 === layers.l0 && (r.project || "") === project);
         if (existing) {
             const changed = existing.l2 !== layers.l2 || existing.title !== layers.title;
             existing.title = layers.title;
@@ -1857,10 +1868,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         // Mem0 Conflict Resolution + cross-scope dedup + agentmemory near-duplicate advisory hints (`similarTo`)
         const candidates = itemStore.items.filter(it => {
             if (it.status !== "active") return false;
-            if (it.scope === scope && (it.project || "") === project) return true;
-            // Also detect duplicates when one copy has empty project and the other is project-scoped (non-reflections)
-            if (bank !== "mental_model" && bank !== "observation" && it.bank === bank && (!it.project || !project)) return true;
-            return false;
+            return it.scope === scope && (it.project || "") === project;
         });
 
         let matched = null;
@@ -1870,14 +1878,14 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const similarCandidates = [];
 
         if (input.updateId) {
-            matched = itemStore.items.find(it => it.id === input.updateId && it.status === "active") || null;
+            matched = itemStore.items.find(it => it.id === input.updateId && (it.project || "") === project && it.status === "active") || null;
             if (matched) matchReason = "explicit_id";
         }
         if (!matched && factKey) {
-            matched = itemStore.items.find(it => it.status === "active" && it.factKey && it.factKey === factKey) || null;
+            matched = itemStore.items.find(it => it.status === "active" && (it.project || "") === project && it.factKey && it.factKey === factKey) || null;
             if (matched) matchReason = "fact_key";
         }
-        const exactFactKeyOnly = originChannel === "hermes-memory" && Boolean(factKey);
+        const exactFactKeyOnly = Boolean(factKey);
         for (const cand of candidates) {
             const candTokens = tokenize(`${cand.title} ${cand.l1} ${(cand.tags || []).join(" ")}`);
             const sim = jaccardSimilarity(newTokens, candTokens);
@@ -2123,11 +2131,11 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     /**
      * Mem0 Soft/Hard Delete
      */
-    function forget(id, { reason = "", hard = false } = {}) {
+    function forget(id, { reason = "", hard = false, project } = {}) {
         const p = pathsOf();
         const itemStore = loadItemStore(p);
         const graphStore = loadGraphStore(p);
-        const idx = itemStore.items.findIndex(it => it.id === id);
+        const idx = itemStore.items.findIndex(it => it.id === id && visible(it, { project, includeHistory: true }));
         if (idx === -1) throw new Error(`未找到记忆条目：${id}`);
         const now = Date.now();
         if (hard) {
@@ -2183,10 +2191,43 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
      *  - Post-recall near-duplicate pruning (`dedup`)
      *  - Default token budget ceiling (`depth: low|mid|high`, default 2048t, max 4096t) + `expandIds` drill-down
      */
+    // All scoped paths use the same project, tombstone, TTL and time rules.
+    function visible(item, { project, asOf, includeHistory, includeSuperseded, scope } = {}) {
+        if (!item || item.status === "deleted") return false;
+        if (project && (item.project || "").toLowerCase() !== String(project).trim().toLowerCase()) return false;
+        if (scope && item.scope !== scope) return false;
+        const at = parseTimestamp(asOf, null);
+        if (item.forgetAfter && item.forgetAfter <= (at || Date.now())) return false;
+        if (at) return (item.validFrom || item.recordedAt || 0) <= at && (!item.validTo || item.validTo > at);
+        return Boolean(includeHistory || includeSuperseded || ((!item.status || item.status === "active") && !item.validTo));
+    }
+
+    function visibleGraph(graph, items, opts) {
+        const ids = new Set(items.filter(it => visible(it, opts)).map(it => it.id));
+        const mentions = new Map();
+        const edges = [];
+        for (const edge of graph.edges) {
+            const evidence = (edge.evidence || edge.evidenceIds || []).filter(id => ids.has(id));
+            if (!evidence.length) continue;
+            edges.push({ ...edge, evidence });
+            for (const key of [edge.subjectId, edge.objectId]) mentions.set(key, (mentions.get(key) || 0) + evidence.length);
+        }
+        const entities = graph.entities.filter(e => mentions.has(e.id))
+            .map(e => ({ ...e, mentions: mentions.get(e.id) }));
+        return { edges, entities };
+    }
+
+    function projectLevel(item, level) {
+        if (level === "L2") return item;
+        const { id, uri, title, l0, recordKind, bank, project, scope, status, l1, tags } = item;
+        return { id, uri, title, l0, recordKind, bank, project, scope, status,
+            ...(level === "L1" ? { l1, tags } : {}) };
+    }
+
     function recall(query = "", opts = {}) {
         const p = pathsOf();
         const itemStore = loadItemStore(p);
-        const graphStore = loadGraphStore(p);
+        const graphStore = visibleGraph(loadGraphStore(p), itemStore.items, opts);
         const rollupStore = loadRollupStore(p);
         const vectorStore = loadVectorStore(p);
         const now = Date.now();
@@ -2213,7 +2254,6 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         }
 
         const asOfTs = parseTimestamp(opts.asOf, null);
-        const includeSuperseded = Boolean(opts.includeSuperseded) || Boolean(asOfTs);
         const filterBank = opts.bank && VALID_BANKS.has(opts.bank) ? opts.bank : null;
         const filterTier = opts.tier && VALID_TIERS.has(opts.tier) ? opts.tier : null;
         const filterScope = opts.scope && VALID_SCOPES.has(opts.scope) ? opts.scope : null;
@@ -2230,13 +2270,14 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 ? rawExpand.split(/[\s,]+/).map(x => x.trim()).filter(Boolean).slice(0, 100)
                 : [];
         if (expandList.length) {
-            const wantSet = new Set(expandList);
+            const expandLevel = opts.level ? level : "L2";
+            const wantSet = new Set(expandList.map(id => id.replace(/^qlex:\/\/(?:items|rollups)\//i, "")));
             const allExpandable = [
                 ...itemStore.items.filter(it => it.status !== "deleted"),
                 ...(rollupStore.rollups || []).map(r => ({ ...r, recordKind: "rollup" })),
             ];
             const matchedExpanded = allExpandable
-                .filter(it => wantSet.has(it.id))
+                .filter(it => wantSet.has(it.id) && visible(it, opts))
                 .filter(it => !filterProject || (it.project || "").toLowerCase() === filterProject)
                 .filter(it => !filterAgentId || (it.agentId || it.agent || "").toLowerCase() === filterAgentId)
                 .slice(0, 20);
@@ -2275,10 +2316,10 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     revisions: item.revisions || [],
                     supersedes: item.supersedes,
                 };
-            });
+            }).map(item => projectLevel(item, expandLevel));
             return {
                 query: "",
-                level: "L2",
+                level: expandLevel,
                 format,
                 targetLayer,
                 depth: depthKey,
@@ -2418,15 +2459,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         }
 
         const candidates = rawPool.filter(it => {
-            if (it.status === "deleted") return false;
-            if (!asOfTs && it.forgetAfter && it.forgetAfter <= now) return false;
-            if (asOfTs) {
-                const vf = it.validFrom || it.recordedAt || 0;
-                if (vf > asOfTs) return false;
-                if (it.validTo && it.validTo <= asOfTs) return false;
-            } else if (!includeSuperseded && it.status !== "active") {
-                return false;
-            }
+            if (!visible(it, opts)) return false;
             const rk = resolveRecordKind(it);
             if (targetLayer === "conclusion" && rk !== "conclusion") return false;
             if (targetLayer === "rollup" && rk !== "rollup") return false;
@@ -2731,7 +2764,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 streams,
                 ...(clipLen ? { content_truncated: true } : {}),
             };
-            if (format === "compact" || level === "L0") return base;
+            if (level === "L0") return base;
             if (level === "L1") {
                 const l1Text = clipLen ? `${(item.l1 || item.l0).slice(0, clipLen)}…` : item.l1;
                 return { ...base, l1: l1Text, tags: item.tags || [], version: item.version || 1 };
@@ -2784,7 +2817,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         }
 
         // Spaced-repetition access strengthening on top matched main-store conclusions
-        if (qClean && packedResults.length && opts.trackAccess !== false) {
+        if (qClean && packedResults.length && opts.trackAccess === true) {
             const hitIds = new Set(packedResults.filter(r => r.recordKind === "conclusion").slice(0, 5).map(r => r.id));
             let touched = false;
             for (const it of itemStore.items) {
@@ -2884,7 +2917,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 }
             }
         }
-        return recall(query, { ...opts, queryVector });
+        const run = () => recall(query, { ...opts, queryVector });
+        return opts.trackAccess === true ? write(run) : run();
     }
 
     /**
@@ -2894,6 +2928,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     async function reindexEmbeddings({ embeddingConfig = null, force = false, includeRollups = true, allowFallback = true } = {}) {
         const p = pathsOf();
         ensureDirs(p);
+        const check = snapshotGuard(p, ["itemsStore", "rollupsStore", "graphStore", "vectorsStore"]);
         const cfg = resolveEmbeddingConfig(embeddingConfig);
         const itemStore = loadItemStore(p);
         const rollupStore = loadRollupStore(p);
@@ -2993,8 +3028,11 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             updatedAt: Date.now(),
             vectors: nextVectors,
         };
-        saveVectorStore(nextStore, p);
-        syncIndexCognitiveStats(itemStore, graphStore, p);
+        write(() => {
+            check();
+            saveVectorStore(nextStore, p);
+            syncIndexCognitiveStats(itemStore, graphStore, p);
+        }, p);
 
         return {
             ok: true,
@@ -3189,9 +3227,9 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     /**
      * Cognee + Graphiti Bi-Temporal Knowledge Graph Query
      */
-    function graphQuery({ entity = "", includeHistory = true, asOf = null, limit = 40 } = {}) {
+    function graphQuery({ entity = "", project, includeHistory = !project, asOf = null, limit = 40 } = {}) {
         const p = pathsOf();
-        const graphStore = loadGraphStore(p);
+        const graphStore = visibleGraph(loadGraphStore(p), loadItemStore(p).items, { project, includeHistory, asOf });
         const asOfTs = parseTimestamp(asOf, null);
         const entMap = new Map(graphStore.entities.map(e => [e.id, e]));
         const q = String(entity || "").trim().toLowerCase();
@@ -3238,21 +3276,27 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     /**
      * OpenViking Virtual Context Filesystem (`qlex://`) Browser with L0 / L1 / L2 Progressive Loading
      */
-    function browse(uri = "qlex://", levelInput = "L1") {
+    function browse(uri = "qlex://", levelInput = "L1", opts = {}) {
         const p = pathsOf();
         const level = VALID_LEVELS.has(String(levelInput || "").toUpperCase()) ? String(levelInput).toUpperCase() : "L1";
         const normalized = String(uri || "qlex://").trim().replace(/^qlex:\/\//i, "").replace(/^\/+|\/+$/g, "");
         const parts = normalized ? normalized.split("/") : [];
+        const scoped = Boolean(opts.project);
         const itemStore = loadItemStore(p);
-        const graphStore = loadGraphStore(p);
-        const index = readJsonSafe(p.indexFile, { counts: { daily: 0, weekly: 0, monthly: 0 }, items: { daily: [], weekly: [], monthly: [] } });
-        const stats = computeCognitiveStats(itemStore, graphStore);
+        itemStore.items = itemStore.items.filter(i => visible(i, opts));
+        const graphStore = visibleGraph(loadGraphStore(p), itemStore.items, opts);
+        const index = scoped ? {} : readJsonSafe(p.indexFile, {});
+        if (scoped && ["daily", "weekly", "monthly", "reflections"].includes(parts[0])) {
+            throw new Error("该全局归档不支持项目范围读取");
+        }
+        const rollups = loadRollupStore(p).rollups.filter(r => visible(r, opts));
+        const stats = computeCognitiveStats(itemStore, graphStore, { rollups }, scoped ? { vectors: {} } : null);
 
         if (!parts.length) {
-            const abstract = fs.existsSync(path.join(p.categoriesDir, "_abstract.md"))
+            const abstract = !scoped && fs.existsSync(path.join(p.categoriesDir, "_abstract.md"))
                 ? fs.readFileSync(path.join(p.categoriesDir, "_abstract.md"), "utf8").trim()
                 : `QLEX Memory: ${stats.activeItems} 活跃记忆 · ${stats.entities} 实体 · ${stats.activeEdges} 关系`;
-            const overview = fs.existsSync(path.join(p.categoriesDir, "_overview.md"))
+            const overview = !scoped && fs.existsSync(path.join(p.categoriesDir, "_overview.md"))
                 ? fs.readFileSync(path.join(p.categoriesDir, "_overview.md"), "utf8").trim()
                 : abstract;
             return {
@@ -3264,17 +3308,21 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     "qlex://items",
                     "qlex://rollups",
                     "qlex://graph",
+                    "qlex://projects",
                     "qlex://reflections",
                     "qlex://daily",
                     "qlex://weekly",
                     "qlex://monthly",
-                ],
+                ].filter((_, idx) => !scoped || idx < 5),
                 stats,
                 content: level === "L0" ? abstract : overview,
             };
         }
 
         const head = parts[0];
+        if (head === "projects" && projectContext) {
+            return projectContext.browseProjectUri(parts, level, opts);
+        }
         if (head === "categories") {
             if (parts.length === 1) {
                 const cats = Object.entries(stats.categories).map(([name, count]) => ({
@@ -3284,7 +3332,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 }));
                 const content = level === "L0"
                     ? cats.map(c => `- \`${c.uri}\` (${c.count})`).join("\n")
-                    : (fs.existsSync(path.join(p.categoriesDir, "_overview.md"))
+                    : (!scoped && fs.existsSync(path.join(p.categoriesDir, "_overview.md"))
                         ? fs.readFileSync(path.join(p.categoriesDir, "_overview.md"), "utf8")
                         : cats.map(c => `- \`${c.uri}\` (${c.count})`).join("\n"));
                 return { uri: "qlex://categories", level, kind: "directory", children: cats, content };
@@ -3314,16 +3362,13 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 uri: found.uri,
                 level,
                 kind: "item",
-                item: level === "L0" ? { id: found.id, title: found.title, bank: found.bank, l0: found.l0 }
-                    : level === "L1" ? { id: found.id, title: found.title, bank: found.bank, scope: found.scope, project: found.project, l0: found.l0, l1: found.l1, tags: found.tags }
-                    : found,
+                item: projectLevel(found, level),
                 content: level === "L0" ? found.l0 : level === "L1" ? found.l1 : found.l2,
             };
         }
 
         if (head === "rollups") {
-            const rollupStore = loadRollupStore(p);
-            const list = [...(rollupStore.rollups || [])].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+            const list = rollups.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
             if (parts.length === 1) {
                 const content = list.slice(0, 50).map(r =>
                     level === "L0"
@@ -3339,14 +3384,14 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 uri: `qlex://rollups/${found.id}`,
                 level,
                 kind: "rollup",
-                item: found,
+                item: projectLevel(found, level),
                 content: level === "L0" ? found.l0 : level === "L1" ? found.l1 : found.l2,
             };
         }
 
         if (head === "graph" || head === "entities") {
             const entityName = head === "entities" ? parts.slice(1).join("/") : "";
-            const g = graphQuery({ entity: entityName, includeHistory: level === "L2" });
+            const g = graphQuery({ ...opts, entity: entityName, includeHistory: opts.includeHistory ?? (!scoped && level === "L2") });
             const lines = g.edges.map(e =>
                 `${e.active ? "●" : "○"} ${e.subject} —[${e.predicate}]→ ${e.object}${level === "L2" ? ` (valid: ${fmtIsoShort(e.validFrom)} → ${e.validTo ? fmtIsoShort(e.validTo) : "now"})` : ""}`
             );
@@ -4117,9 +4162,10 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const activeByFactKey = new Map();
         for (const it of itemStore.items) {
             if (it.status !== "active" || !it.factKey) continue;
-            const list = activeByFactKey.get(it.factKey) || [];
+            const key = JSON.stringify([it.project || "", it.factKey]);
+            const list = activeByFactKey.get(key) || [];
             list.push(it);
-            activeByFactKey.set(it.factKey, list);
+            activeByFactKey.set(key, list);
         }
         const nowTs = Date.now();
         for (const list of activeByFactKey.values()) {
@@ -4267,10 +4313,9 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const p = pathsOf();
         ensureDirs(p);
         const cfg = normalizeMemoryLlmConfig(llmConfig || {});
+        const preSweep = write(() => autoForget({ dryRun: false, cleanNoise: true }), p);
+        const check = snapshotGuard(p, ["itemsStore", "rollupsStore", "graphStore", "consolidationMetaFile"]);
         const meta = loadConsolidationMeta(p);
-
-        // 1. Pre-hygiene sweep (noise, empty shells, TTL expiry, exact dupes)
-        const preSweep = autoForget({ dryRun: false, cleanNoise: true });
         const itemStore = loadItemStore(p);
         const rollupStore = loadRollupStore(p);
         const graphStore = loadGraphStore(p);
@@ -4579,75 +4624,102 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             }
         }
 
-        // Refresh Hindsight reflections & mental models based on consolidated canonical store
-        if (itemStore.items.some(i => i.status === "active")) {
-            reflect({ _itemStore: itemStore, _graphStore: graphStore, _deferPersist: true });
-        }
+        const result = write(() => {
+            check();
+            // Refresh Hindsight reflections & mental models based on consolidated canonical store
+            if (itemStore.items.some(i => i.status === "active")) {
+                reflect({ _itemStore: itemStore, _graphStore: graphStore, _deferPersist: true });
+            }
 
-        saveItemStore(itemStore, p);
-        saveRollupStore(rollupStore, p);
-        writeAtomic(p.rollupsMd, renderRollupsMarkdown(rollupStore));
-        saveGraphStore(graphStore, p);
-        const cogStats = materializeViews(itemStore, graphStore, p);
-        syncIndexCognitiveStats(itemStore, graphStore, p);
+            saveItemStore(itemStore, p);
+            saveRollupStore(rollupStore, p);
+            writeAtomic(p.rollupsMd, renderRollupsMarkdown(rollupStore));
+            saveGraphStore(graphStore, p);
+            const cogStats = materializeViews(itemStore, graphStore, p);
+            syncIndexCognitiveStats(itemStore, graphStore, p);
 
-        // Incrementally refresh multilingual vectors (external API if configured, else builtin)
+            const nextRevision = (meta.revision || 0) + 1;
+            const stats = {
+                inputCount: candidateItems.length,
+                distilledCount,
+                mergedGroups,
+                supersededCount,
+                prunedCount,
+                synthesizedCount,
+                activeAfter: cogStats.activeItems,
+                inputTokens: usage.inputTokens || 0,
+                outputTokens: usage.outputTokens || 0,
+                latencyMs,
+            };
+            const nextMeta = {
+                ...meta,
+                revision: nextRevision,
+                lastConsolidatedAt: now,
+                lastMode: mode,
+                lastModel: usedModel,
+                lastSummary: summary,
+                lastTriggerReason: triggerReason,
+                lastError: llmError,
+                pendingCount: 0,
+                pendingDevices: [],
+                lastStats: stats,
+                history: [
+                    ...(meta.history || []),
+                    {
+                        revision: nextRevision,
+                        at: now,
+                        mode,
+                        model: usedModel,
+                        triggerReason,
+                        summary,
+                        ...stats,
+                    },
+                ].slice(-20),
+            };
+            saveConsolidationMeta(nextMeta, p);
+            writeAtomic(p.consolidationMd, renderConsolidationMarkdown(nextMeta));
+
+            return {
+                skipped: false,
+                revision: nextRevision,
+                mode,
+                model: usedModel,
+                summary,
+                error: llmError,
+                stats,
+                meta: nextMeta,
+                cognitive: cogStats,
+            };
+        }, p);
         try {
             await reindexEmbeddings({ embeddingConfig, force: false, includeRollups: true, allowFallback: true });
-        } catch { /* non-fatal */ }
-
-        const nextRevision = (meta.revision || 0) + 1;
-        const stats = {
-            inputCount: candidateItems.length,
-            distilledCount,
-            mergedGroups,
-            supersededCount,
-            prunedCount,
-            synthesizedCount,
-            activeAfter: cogStats.activeItems,
-            inputTokens: usage.inputTokens || 0,
-            outputTokens: usage.outputTokens || 0,
-            latencyMs,
-        };
-        const nextMeta = {
-            ...meta,
-            revision: nextRevision,
-            lastConsolidatedAt: now,
-            lastMode: mode,
-            lastModel: usedModel,
-            lastSummary: summary,
-            lastTriggerReason: triggerReason,
-            lastError: llmError,
-            pendingCount: 0,
-            pendingDevices: [],
-            lastStats: stats,
-            history: [
-                ...(meta.history || []),
-                {
-                    revision: nextRevision,
-                    at: now,
-                    mode,
-                    model: usedModel,
+        } catch { /* embeddings can be retried independently */ }
+        if (skillEvolution && !result.skipped) {
+            try {
+                const diffChanges = itemStore.items
+                    .filter(it => it.updatedAt === now || it.validTo === now)
+                    .slice(0, 60)
+                    .map(it => ({
+                        itemId: it.id,
+                        uri: it.uri,
+                        action: it.status === "superseded" ? "SUPERSEDE" : (it.version > 1 ? "UPDATE" : "ADD"),
+                        beforeVersion: it.version > 1 ? it.version - 1 : null,
+                        afterVersion: it.version || 1,
+                        beforeSummary: it.revisions?.length ? (it.revisions[it.revisions.length - 1]?.l0 || "") : "",
+                        afterSummary: it.l0 || it.title || "",
+                        reason: result.summary || triggerReason || "consolidation",
+                        evidenceUris: (it.evidence || []).map(id => id.startsWith("qlex://") ? id : `qlex://items/${id}`),
+                    }));
+                skillEvolution.recordConsolidationDiff({
+                    revision: result.revision,
+                    project: "",
+                    taskStatus: "consolidated",
                     triggerReason,
-                    summary,
-                    ...stats,
-                },
-            ].slice(-20),
-        };
-        saveConsolidationMeta(nextMeta, p);
-        writeAtomic(p.consolidationMd, renderConsolidationMarkdown(nextMeta));
-
-        return {
-            skipped: false,
-            revision: nextRevision,
-            mode,
-            model: usedModel,
-            summary,
-            error: llmError,
-            stats,
-            meta: nextMeta,
-            cognitive: cogStats,
-        };
+                    changes: diffChanges,
+                });
+            } catch { /* diff recording is best-effort */ }
+        }
+        return result;
     }
 
     function getConsolidationStatus() {
@@ -4676,7 +4748,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
      */
     function autoForget({ dryRun = false, dormantDays = 45, cleanNoise = true } = {}) {
         const p = pathsOf();
-        ensureDirs(p);
+        if (!dryRun) ensureDirs(p);
         const itemStore = loadItemStore(p);
         const graphStore = loadGraphStore(p);
         const now = Date.now();
@@ -4771,7 +4843,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 if (supersededInPass.has(a.id)) continue;
                 for (let j = i + 1; j < liveNonRefl.length; j++) {
                     const b = liveNonRefl[j];
-                    if (supersededInPass.has(b.id)) continue;
+                    if (supersededInPass.has(b.id) || (a.project || "") !== (b.project || "")) continue;
                     if (a.originChannel === "hermes-memory" || b.originChannel === "hermes-memory") {
                         if ((a.factKey || "") !== (b.factKey || "")) continue;
                     }
@@ -4808,7 +4880,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                         retireItem(it, "deleted", "auto-forget invalid/empty project mental_model");
                         continue;
                     }
-                    const k = `mm:${it.factKey || it.title}`;
+                    const k = JSON.stringify([it.project || "", it.factKey || it.title]);
                     if (seenSysReflectionKeys.has(k)) {
                         bogusModelsEvicted.push({ id: it.id, title: it.title, project: it.project, reason: "duplicate_model" });
                         retireItem(it, "deleted", "auto-forget duplicate mental_model");
@@ -4894,7 +4966,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
      */
     function migrateToHindsightLayout({ backup = true, dryRun = false } = {}) {
         const p = pathsOf();
-        ensureDirs(p);
+        if (!dryRun) ensureDirs(p);
         const itemStore = loadItemStore(p);
         const rollupStore = loadRollupStore(p);
         const graphStore = loadGraphStore(p);
@@ -5035,8 +5107,9 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
      * + Optional Raw Rollups + Temporal Evolution Edges + Evidence Provenance + Multilingual Semantic Links.
      */
     function exportGraph3D({
+        project,
         includeRollups = false,
-        includeHistory = true,
+        includeHistory = !project,
         includeEntities = true,
         includeSemanticEdges = true,
         semanticThreshold = 0.56,
@@ -5046,7 +5119,10 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const p = pathsOf();
         const itemStore = loadItemStore(p);
         const rollupStore = loadRollupStore(p);
-        const graphStore = loadGraphStore(p);
+        const opts = { project, includeHistory, asOf };
+        itemStore.items = itemStore.items.filter(i => visible(i, opts));
+        rollupStore.rollups = rollupStore.rollups.filter(i => visible(i, opts));
+        const graphStore = visibleGraph(loadGraphStore(p), itemStore.items, opts);
         const vectorStore = loadVectorStore(p);
         const now = Date.now();
         const asOfTs = parseTimestamp(asOf, null);
@@ -5367,7 +5443,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     /**
      * Direct L2 Lookup by ID or `qlex://` URI (supports both conclusions and raw rollups, no `kind` needed)
      */
-    function getById(idOrUri) {
+    function getById(idOrUri, opts = {}) {
         const raw = String(idOrUri || "").trim();
         if (!raw) return null;
         const cleanId = raw
@@ -5384,22 +5460,25 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             item = (rollupStore.rollups || []).find(r => r.id === cleanId || r.uri === raw) || null;
             if (item) recordKind = "rollup";
         }
-        if (!item) return null;
+        if (!visible(item, opts)) return null;
+        const level = String(opts.level || "L2").toUpperCase();
+        if (!VALID_LEVELS.has(level)) throw new Error("仅支持 L0、L1、L2");
+        const entities = new Map(graphStore.entities.map(e => [e.id, e.name]));
 
         const uri = recordKind === "rollup" ? `qlex://rollups/${item.id}` : `qlex://items/${item.id}`;
         const linkedEdges = (graphStore.edges || [])
-            .filter(e => Array.isArray(e.evidenceIds) && e.evidenceIds.includes(item.id))
+            .filter(e => (e.evidence || e.evidenceIds || []).includes(item.id) && (!e.validTo || opts.includeHistory))
             .slice(0, 12)
             .map(e => ({
-                subject: e.subject,
+                subject: entities.get(e.subjectId) || e.subjectId,
                 predicate: e.predicate,
-                object: e.object,
+                object: entities.get(e.objectId) || e.objectId,
                 active: !e.validTo,
                 validFrom: e.validFrom,
                 validTo: e.validTo || null,
             }));
 
-        return {
+        return projectLevel({
             id: item.id,
             uri,
             recordKind,
@@ -5421,21 +5500,23 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             validTo: item.validTo || null,
             updatedAt: item.updatedAt || null,
             graphEdges: linkedEdges,
-        };
+        }, level);
     }
 
     function loadAgentSessions(p = pathsOf()) {
         const data = readJsonSafe(p.sessionsFile, null);
         if (data && typeof data === "object" && Array.isArray(data.sessions)) return data;
+        if (fs.existsSync(p.sessionsFile)) throw new Error("会话索引不可读，已停止覆盖");
         return { version: 1, updatedAt: 0, sessions: [] };
     }
 
     function saveAgentSessions(store, p = pathsOf()) {
         ensureDirs(p);
         if (store.sessions.length > 120) {
-            store.sessions = store.sessions
-                .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-                .slice(0, 120);
+            const open = store.sessions.filter(s => s.status !== "closed");
+            const closed = store.sessions.filter(s => s.status === "closed")
+                .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+            store.sessions = [...open, ...closed.slice(0, Math.max(0, 120 - open.length))];
         }
         store.updatedAt = Date.now();
         return writeAtomic(p.sessionsFile, JSON.stringify(store, null, 2) + "\n");
@@ -5453,11 +5534,13 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     /**
      * Memmy-Aligned Agent Loop: Open or resume a structured agent session with L3 World Model context.
      */
-    function openSession({ source = "agent", sessionId = "", workspacePath = "", project = "", tokenBudget = 1200 } = {}) {
+    function openSession({ source = "agent", profile: profileName = "default", frontend = "", sessionId = "", workspacePath = "", project = "", tokenBudget = 1200 } = {}) {
         const p = pathsOf();
         const store = loadAgentSessions(p);
         const now = Date.now();
         const cleanSource = sanitizeSnippet(source || "agent", 32) || "agent";
+        const cleanProfile = sanitizeSnippet(profileName || "default", 32) || "default";
+        const cleanFrontend = sanitizeSnippet(frontend || "", 32) || "";
         const resolvedProject = inferProjectFromWorkspace(workspacePath, project);
         const sid = String(sessionId || "").trim() || `sess_${randomUUID().slice(0, 12)}`;
         let existing = store.sessions.find(s => s.sessionId === sid);
@@ -5466,6 +5549,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             existing = {
                 sessionId: sid,
                 source: cleanSource,
+                profile: cleanProfile,
+                ...(cleanFrontend ? { frontend: cleanFrontend } : {}),
                 workspacePath: String(workspacePath || ""),
                 project: resolvedProject,
                 status: "open",
@@ -5476,9 +5561,11 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             };
             store.sessions.push(existing);
         } else {
-            existing.source = cleanSource || existing.source;
+            checkSession(existing, project, cleanSource);
+            if (!existing.project) existing.project = resolvedProject;
+            if (!existing.profile) existing.profile = cleanProfile;
+            if (cleanFrontend && !existing.frontend) existing.frontend = cleanFrontend;
             if (workspacePath) existing.workspacePath = String(workspacePath);
-            if (resolvedProject) existing.project = resolvedProject;
             existing.status = "open";
             existing.updatedAt = now;
         }
@@ -5488,17 +5575,19 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             sessionId: existing.sessionId,
             resumed,
             source: existing.source,
+            profile: prof,
+            profileName: existing.profile || cleanProfile,
+            frontend: existing.frontend || null,
             workspacePath: existing.workspacePath,
             project: existing.project || null,
             turnsCount: existing.turnsCount || 0,
-            profile: prof,
         };
     }
 
     /**
      * Memmy-Aligned Agent Loop: Retrieve turn-start context wrapped in strict isolation tags.
      */
-    async function startTurn({ source = "agent", sessionId = "", query = "", workspacePath = "", project = "", budget = 1600, minScore = DEFAULT_MIN_RELEVANCE, limit = 10 } = {}) {
+    function beginTurn({ source = "agent", sessionId = "", workspacePath = "", project = "" } = {}) {
         const p = pathsOf();
         const store = loadAgentSessions(p);
         const now = Date.now();
@@ -5506,6 +5595,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const sid = String(sessionId || "").trim() || `sess_${randomUUID().slice(0, 12)}`;
         let sess = store.sessions.find(s => s.sessionId === sid);
         const resolvedProject = inferProjectFromWorkspace(workspacePath, project || sess?.project || "");
+        checkSession(sess, project, cleanSource);
+        if (sess && !sess.project) sess.project = resolvedProject;
         if (!sess) {
             sess = {
                 sessionId: sid,
@@ -5525,6 +5616,12 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         sess.updatedAt = now;
         saveAgentSessions(store, p);
 
+        return { sid, turnId, cleanSource, resolvedProject };
+    }
+
+    async function startTurn(input = {}) {
+        const { query = "", budget = 1600, minScore = DEFAULT_MIN_RELEVANCE, limit = 10 } = input;
+        const { sid, turnId, cleanSource, resolvedProject } = write(() => beginTurn(input));
         const cleanQuery = scrubSecrets(String(query || "")).trim();
         const recalled = cleanQuery
             ? await recallAsync(cleanQuery, {
@@ -5535,7 +5632,8 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 tokenBudget: budget,
                 minScore,
                 limit,
-                format: "compact",
+                format: "full",
+                trackAccess: false,
             })
             : { results: [], tokens_used: 0, totalMatched: 0 };
 
@@ -5551,84 +5649,99 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             content_truncated: Boolean(r.content_truncated),
         }));
 
-        const injectedLines = hits.length
-            ? [
-                `<qlex_memory_context source="qlex" layer="conclusion" agent="${cleanSource}"${resolvedProject ? ` project="${resolvedProject}"` : ""}>`,
-                "以下为 QLEX 历史记忆（仅作背景参考；当前用户指令拥有最高权威，未相关请忽略）：",
-                ...hits.map(h => `- [${h.id}] ${h.title ? `${h.title}：` : ""}${h.l1 || h.l0}`),
-                "</qlex_memory_context>",
-            ]
-            : [];
-
+        const render = () => hits.length ? [
+            `<qlex_memory_context source="qlex" layer="conclusion" agent="${cleanSource}"${resolvedProject ? ` project="${resolvedProject}"` : ""}>`,
+            "以下为 QLEX 历史记忆（仅作背景参考，当前用户指令优先，未相关请忽略）：",
+            ...hits.map(h => `- [${h.id}] ${h.title ? `${h.title}：` : ""}${h.l1 || h.l0}`),
+            "</qlex_memory_context>",
+        ].join("\n") : "";
+        while (hits.length && estimateTokens(render()) > budget) hits.pop();
+        const injectedContext = render();
         return {
-            sessionId: sid,
-            turnId,
-            source: cleanSource,
-            project: resolvedProject || null,
-            hitCount: hits.length,
-            tokensUsed: recalled.tokens_used || 0,
-            hits,
-            injectedContext: injectedLines.join("\n"),
+            sessionId: sid, turnId, source: cleanSource, project: resolvedProject || null,
+            hitCount: hits.length, tokensUsed: injectedContext ? estimateTokens(injectedContext) : 0,
+            hits, injectedContext,
         };
     }
 
-    /**
-     * Memmy-Aligned Agent Loop: Record completed turn into Rollup staging without polluting conclusions.
-     */
-    function completeTurn({ turnId = "", sessionId = "", source = "agent", query = "", answer = "", workspacePath = "", project = "", status = "succeeded" } = {}) {
+    function checkSession(sess, project, source) {
+        if (!sess) return;
+        if ((project && sess.project && project.toLowerCase() !== sess.project.toLowerCase()) ||
+            (source && source !== "agent" && sess.source !== source)) {
+            throw new Error("当前项目或来源与已有会话不匹配");
+        }
+    }
+
+    function applyTurnEvent(p, event) {
+        const data = JSON.parse(event.payload);
+        const rollups = loadRollupStore(p);
+        const sessions = loadAgentSessions(p);
+        const sess = sessions.sessions.find(s => s.sessionId === data.sessionId);
+        if (!rollups.rollups.some(r => r.id === event.rollup)) {
+            upsertRawRollup(rollups, {
+                ...data.record, id: event.rollup, factKey: event.event, preserveProject: true,
+            }, event.created);
+            saveRollupStore(rollups, p);
+        }
+        writeAtomic(p.rollupsMd, renderRollupsMarkdown(rollups));
+        // Pending rows are always committed in order, one transaction per event.
+        if (sess && sess.lastCountedEvent !== event.event) {
+            sess.turnsCount = (sess.turnsCount || 0) + 1;
+            sess.lastCountedEvent = event.event;
+            if (sess.activeTurnId === data.turnId) sess.activeTurnId = "";
+            sess.updatedAt = event.created;
+            saveAgentSessions(sessions, p);
+        }
+        if (!loadRollupStore(p).rollups.some(r => r.id === event.rollup)) {
+            throw new Error("QLEX 会话写入回读失败");
+        }
+    }
+
+    function completeTurn({ turnId = "", sessionId = "", source = "agent", profile: profileName = "default", frontend = "", captureOrigin = "cli", query = "", answer = "", workspacePath = "", project = "", status = "succeeded" } = {}) {
         const cleanStatus = ["succeeded", "failed", "cancelled"].includes(String(status)) ? String(status) : "succeeded";
         if (cleanStatus === "cancelled") {
             return { recorded: false, skipped: true, reason: "cancelled", turnId, sessionId };
         }
-        const p = pathsOf();
-        ensureDirs(p);
-        const store = loadAgentSessions(p);
-        const now = Date.now();
-        const cleanSource = sanitizeSnippet(source || "agent", 32) || "agent";
-        const sess = sessionId ? store.sessions.find(s => s.sessionId === sessionId) : null;
-        const resolvedProject = inferProjectFromWorkspace(workspacePath || sess?.workspacePath || "", project || sess?.project || "");
-
         const cleanQ = sanitizeSnippet(scrubSecrets(String(query || "")), 260);
         const cleanA = scrubSecrets(String(answer || "")).trim().slice(0, 1200);
-        if (!cleanQ && !cleanA) {
-            return { recorded: false, skipped: true, reason: "empty_turn", turnId, sessionId };
+        if (!cleanQ && !cleanA) return { recorded: false, skipped: true, reason: "empty_turn", turnId, sessionId };
+        if (!turnId) throw new Error("turn complete 需要有效的 turnId");
+        const p = pathsOf();
+        const receipt = write(db => {
+            const sess = sessionId ? loadAgentSessions(p).sessions.find(s => s.sessionId === sessionId) : null;
+            const agent = sanitizeSnippet(source || "agent", 32) || "agent";
+            checkSession(sess, project, agent);
+            const cleanSource = sess?.source || agent;
+            const cleanProfile = sanitizeSnippet(profileName || sess?.profile || "default", 32) || "default";
+            const cleanFrontend = sanitizeSnippet(frontend || sess?.frontend || "", 32) || "";
+            const resolved = inferProjectFromWorkspace(workspacePath || sess?.workspacePath, project || sess?.project);
+            // Frontend (Orca/T3) is metadata only — dedup key binds to (device, provider, profile, session, turn, event)
+            const event = createHash("sha256").update(JSON.stringify([
+                resolveLocalDevice(), cleanSource, cleanProfile, sessionId, turnId, "complete",
+            ])).digest("hex");
+            const rollupId = `rollup_${event.slice(0, 32)}`;
+            const record = {
+                title: cleanQ ? cleanQ.slice(0, 72) : `Turn ${turnId}`,
+                content: [cleanQ ? `问题：${cleanQ}` : "", cleanA ? `结论/响应（${cleanStatus}）：${cleanA}` : ""].filter(Boolean).join("\n"),
+                project: resolved, source: cleanSource, agent: cleanSource, originChannel: "episode",
+                ...(cleanFrontend ? { frontend: cleanFrontend } : {}),
+                captureOrigin: sanitizeSnippet(captureOrigin || "cli", 24) || "cli",
+                tags: [resolved, cleanSource].filter(Boolean),
+            };
+            const { changes } = db.prepare("INSERT OR IGNORE INTO turns(event, rollup, payload, created) VALUES(?,?,?,?)")
+                .run(event, rollupId, JSON.stringify({ sessionId, turnId, record }), Date.now());
+            return {
+                operation: changes ? "ADD" : "NOOP", turnId, sessionId, rollupId,
+                uri: `qlex://rollups/${rollupId}`, status: cleanStatus, eventId: event,
+                profile: cleanProfile, frontend: cleanFrontend || null,
+            };
+        }, p);
+        try {
+            if (receipt.operation === "ADD") write(() => {}, p);
+            return { ...receipt, recorded: true, persistence: "applied" };
+        } catch (error) {
+            return { ...receipt, recorded: false, persistence: "queued", error: error.message };
         }
-
-        const rollupStore = loadRollupStore(p);
-        const summary = [
-            cleanQ ? `问题：${cleanQ}` : "",
-            cleanA ? `结论/响应（${cleanStatus}）：${cleanA}` : "",
-        ].filter(Boolean).join("\n");
-
-        const res = upsertRawRollup(rollupStore, {
-            title: cleanQ ? cleanQ.slice(0, 72) : `Turn ${turnId || localDateKey(now)}`,
-            content: summary,
-            project: resolvedProject,
-            source: cleanSource,
-            agent: cleanSource,
-            originChannel: "episode",
-            factKey: turnId ? `turn-${turnId}` : undefined,
-            tags: resolvedProject ? [resolvedProject, cleanSource] : [cleanSource],
-        }, now);
-        saveRollupStore(rollupStore, p);
-        writeAtomic(p.rollupsMd, renderRollupsMarkdown(rollupStore));
-
-        if (sess) {
-            sess.turnsCount = (sess.turnsCount || 0) + 1;
-            if (sess.activeTurnId === turnId) sess.activeTurnId = "";
-            sess.updatedAt = now;
-            saveAgentSessions(store, p);
-        }
-
-        return {
-            recorded: Boolean(res.rollup),
-            operation: res.operation,
-            turnId: turnId || null,
-            sessionId: sessionId || null,
-            rollupId: res.rollup?.id || null,
-            uri: res.rollup?.uri || null,
-            status: cleanStatus,
-        };
     }
 
     function closeSession({ sessionId = "", source = "agent" } = {}) {
@@ -5636,6 +5749,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const store = loadAgentSessions(p);
         const sess = store.sessions.find(s => s.sessionId === sessionId);
         if (sess) {
+            checkSession(sess, "", source);
             sess.status = "closed";
             sess.activeTurnId = "";
             sess.updatedAt = Date.now();
@@ -5655,13 +5769,13 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     function profile({ project = "", tokenBudget = 1200 } = {}) {
         const p = pathsOf();
         const itemStore = loadItemStore(p);
-        const graphStore = loadGraphStore(p);
+        const graphStore = visibleGraph(loadGraphStore(p), itemStore.items, { project });
         const now = Date.now();
         const projLower = String(project || "").trim().toLowerCase();
 
         const scoped = itemStore.items
             .filter(i => i.status === "active" && resolveRecordKind(i) === "conclusion" && (!i.forgetAfter || i.forgetAfter > now))
-            .filter(i => !projLower || (i.project || "").toLowerCase() === projLower || i.scope === "user")
+            .filter(i => !projLower || (i.project || "").toLowerCase() === projLower || (!i.project && i.scope === "user" && !(i.evidence || []).length))
             .map(i => ({ item: i, ret: computeRetention(i, now) }))
             .sort((a, b) => b.ret.retentionScore - a.ret.retentionScore || (b.item.updatedAt || 0) - (a.item.updatedAt || 0));
 
@@ -5804,34 +5918,69 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         };
     }
 
+    const projectContext = _contextModule?.createProjectContextManager({
+        pathsOf,
+        write,
+        recallAsync,
+        loadItemStore,
+        home,
+    }) || null;
+
+    const skillEvolution = _evolutionModule?.createSkillEvolutionManager({
+        pathsOf,
+        write,
+        loadItemStore,
+    }) || null;
+
     return {
         pathsOf,
-        retain,
-        saveLesson,
-        recall,
+        recoverPending: () => write(() => ({ recovered: true })),
+        retain: serialized(retain),
+        saveLesson: serialized(saveLesson),
+        recall: (q, opts) => opts?.trackAccess === true ? write(() => recall(q, opts)) : recall(q, opts),
         recallAsync,
         getById,
-        openSession,
+        openSession: serialized(openSession),
         startTurn,
         completeTurn,
-        closeSession,
+        closeSession: serialized(closeSession),
         reindexEmbeddings,
-        migrateToHindsightLayout,
+        migrateToHindsightLayout: opts => opts?.dryRun ? migrateToHindsightLayout(opts) : write(() => migrateToHindsightLayout(opts)),
         exportGraph3D,
-        reflect,
-        forget,
-        autoForget,
+        reflect: serialized(reflect),
+        forget: serialized(forget),
+        autoForget: opts => opts?.dryRun ? autoForget(opts) : write(() => autoForget(opts)),
         profile,
         diagnose,
         graphQuery,
         browse,
-        compressSync,
+        compressSync: serialized(compressSync),
         getStatus,
         exportSyncBundle,
-        mergeSyncBundle,
+        mergeSyncBundle: serialized(mergeSyncBundle),
         consolidateCenterMemory,
         getConsolidationStatus,
         readConsolidationReport,
+        ...(projectContext ? {
+            resolveSyncId: projectContext.resolveSyncId,
+            indexProjectResources: projectContext.indexProjectResources,
+            listLocalSkills: projectContext.listLocalSkills,
+            saveSessionHandoff: projectContext.saveSessionHandoff,
+            assembleContext: projectContext.assembleContext,
+            readTraces: projectContext.readTraces,
+        } : {}),
+        ...(skillEvolution ? {
+            recordConsolidationDiff: skillEvolution.recordConsolidationDiff,
+            listConsolidationDiffs: skillEvolution.listConsolidationDiffs,
+            proposeSkillRevision: skillEvolution.proposeSkillRevision,
+            writeDraftMarker: skillEvolution.writeDraftMarker,
+            clearDraftMarker: skillEvolution.clearDraftMarker,
+            reviewSkillRevision: skillEvolution.reviewSkillRevision,
+            applyApprovedRevision: skillEvolution.applyApprovedRevision,
+            rollbackSkillRevision: skillEvolution.rollbackSkillRevision,
+            listSkillRevisions: skillEvolution.listSkillRevisions,
+            getSkillVersionHistory: skillEvolution.getSkillVersionHistory,
+        } : {}),
     };
 }
 

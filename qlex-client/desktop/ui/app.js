@@ -1733,6 +1733,7 @@ function renderEStage() {
             </div>
             <div class="btn-row">
               <button type="button" class="glass-btn sm primary" data-action="install-memory-skill">✦ 部署 ${ms.totalCount || 9} 工具技能</button>
+              <button type="button" class="glass-btn sm" data-action="doctor-memory-skill">✓ 检查接入</button>
               <button type="button" class="glass-btn sm" data-action="toggle-memory-embedding-config">⚡ 多语言向量</button>
               <button type="button" class="glass-btn sm" data-action="memory-profile">项目画像</button>
               <button type="button" class="glass-btn sm" data-action="memory-auto-forget">清理与诊断</button>
@@ -2910,8 +2911,33 @@ document.addEventListener("click", (event) => {
             void runAction(actionBtn, async () => {
                 const res = await window.qlex.installMemorySkill();
                 const st = res.result?.status;
-                notify(`已将 qlex-memory 部署到 ${st?.installedCount || 0}/${st?.totalCount || 6} 个工具目录`);
+                notify(`已将 qlex-memory 部署到 ${st?.installedCount || 0}/${st?.totalCount || 9} 个工具目录`);
                 return res.state;
+            });
+        } else if (act === "doctor-memory-skill") {
+            void runAction(actionBtn, async () => {
+                const doc = await window.qlex.memorySkillDoctor({ probe: true });
+                const lines = [
+                    `# QLEX 宿主接入检查 · 匹配 ${doc.matched}/${doc.entries?.length || 9} · 脚本实调通过 ${doc.passed}`,
+                    `- Node: ${doc.runtime?.node || "-"} (node:sqlite=${doc.runtime?.sqlite ? "可用" : "缺失"})`,
+                    "",
+                    "## 宿主适配矩阵",
+                    ...(doc.adapters || []).map(a =>
+                        `- **${a.host}** (${a.provider}) · 状态: \`${a.status}\` · 部署: ${a.deployed ? "✓" : "✗"} · 发现: ${a.discovered} · 调用: ${a.invoked} · 自动召回: ${a.autoRecall} · 自动采集: ${a.autoCapture}${a.blockedReason ? ` · 阻塞: ${a.blockedReason}` : ""}`
+                    ),
+                ];
+                if (doc.frontendBackends?.length) {
+                    lines.push("", "## 前端与执行器去重矩阵", ...doc.frontendBackends.map(fb =>
+                        `- \`${fb.pair}\` · 状态: ${fb.status} · 采集归属: ${fb.dedupOwner}${fb.blockedReason ? ` · 阻塞: ${fb.blockedReason}` : ""}`
+                    ));
+                }
+                if (doc.duplicateCandidates?.length) {
+                    lines.push("", "## 目录去重提示", ...doc.duplicateCandidates.map(d => `- ${d.host}: 优先保留 ${d.prefer}，核验后再处理 ${d.redundant}`));
+                }
+                memoryPreview = { kind: "doctor", key: `接入诊断 (${doc.passed}/${doc.matched})`, uri: "qlex://doctor", content: lines.join("\n") };
+                renderEStage();
+                notify(`接入检查完成：${doc.passed}/${doc.matched} 份脚本实调通过`);
+                return null;
             });
         } else if (act === "memory-profile") {
             void runAction(actionBtn, async () => {

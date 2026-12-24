@@ -16,7 +16,7 @@ async function resolveDirectory(directory) {
 
 function createClientCommands({
     store, usage, pairing, skills, memoryArchive, tailscale, updater, sync,
-    desktopState, dockState, broadcast, installSkill, memorySkillStatus,
+    desktopState, dockState, broadcast, installSkill, memorySkillStatus, runMemorySkillDoctor,
 }) {
     // Read the current store *after* awaited work. A different window may have
     // changed settings while a scan or network request was running.
@@ -107,6 +107,15 @@ function createClientCommands({
             return result;
         }),
         "qlex:memory-skill-status": () => memorySkillStatus(namespaces(), true),
+        "qlex:memory-skill-doctor": input => runMemorySkillDoctor({ probe: Boolean(input?.probe), checkBinaries: input?.checkBinaries !== false }),
+        "qlex:memory-context-assemble": input => memoryArchive.assembleContext(input || {}),
+        "qlex:memory-index-resources": input => memoryArchive.indexProjectResources(input || {}),
+        "qlex:skill-evolution-list": input => ({
+            revisions: memoryArchive.listSkillRevisions(input || {}),
+            diffs: memoryArchive.listConsolidationDiffs(input || {}),
+        }),
+        "qlex:skill-evolution-propose": input => memoryArchive.proposeSkillRevision(input || {}),
+        "qlex:skill-evolution-review": input => memoryArchive.reviewSkillRevision(input || {}),
 
         "qlex:compress-memory": async () => { await archive(); return broadcast(); },
         "qlex:read-memory-archive": input => memoryArchive.readEntry(input?.kind, input?.key),

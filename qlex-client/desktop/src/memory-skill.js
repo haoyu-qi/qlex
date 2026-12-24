@@ -13,44 +13,31 @@ const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { homedir } = require("node:os");
 const { SKILL_ROOTS } = require("./skill-sync");
-const { ENGINE_VERSION } = require("./memory-core");
+const memoryCore = require("./memory-core");
+const { ENGINE_VERSION } = memoryCore;
 
 const MEMORY_SKILL_NAME = "qlex-memory";
-const MEMORY_SKILL_VERSION = "3.6.0";
+const MEMORY_SKILL_VERSION = "3.7.0";
+const LEGACY_RELS = ["SKILL.md", "scripts/memory-core.cjs", "scripts/memory-embeddings.cjs", "scripts/qlex_memory.mjs"];
+const LEGACY_360_HASH = "80e6fd3031b9fe9b413f70b0e912a0c7900be401d692669860b836eac3d6db8c";
+const RELS = [
+    ...LEGACY_RELS,
+    "scripts/memory-writer.cjs",
+    "scripts/memory-context.cjs",
+    "scripts/skill-evolution.cjs",
+    "scripts/adapters.cjs",
+    "scripts/hook-handler.cjs",
+    "scripts/mcp-server.mjs",
+    "scripts/doctor.cjs",
+    "scripts/qlex-memory.sh",
+    "references/commands.md",
+];
+const asset = name => fs.readFileSync(path.join(__dirname, "memory-skill", name), "utf8");
 
-function buildSkillMarkdown() {
-    return `---
-name: qlex-memory
-description: >
-  QLEX 统一长期记忆、L3 世界模型画像与时序知识图谱技能 (v${MEMORY_SKILL_VERSION} · Hindsight + Memmy-Aligned)。
-  具备 4 路混合 RRF 检索（Okapi BM25 + 多语言向量余弦 + 枢纽降权 2-hop 图谱 BFS + Ebbinghaus 遗忘衰减）、
-  L3 World Model 四维画像、Session/Turn 闭环与安全隔离规则、按 ID 直读 L2 全文、最低相关度阈值过滤及 3D 星图导出。
-  Use when prior preferences, project decisions, architectural contracts, recurring bugs, reusable lessons,
-  or cross-agent/cross-device context may be relevant, or to capture durable facts. Skip for trivial local edits.
----
+function buildReference() {
+    return `# QLEX Memory v${MEMORY_SKILL_VERSION}
 
-# QLEX Memory — 跨 Agent 持久记忆与知识图谱技能 (v${MEMORY_SKILL_VERSION})
-
-本技能由 **QLEX 桌面工作台**自动维护，直接读写本机统一记忆目录（默认 \`~/Documents/QLEX-Memory\`，支持通过环境变量 \`QLEX_MEMORY_DIR\` 覆盖）。
-
-## Ground Rules（核心行为准则）
-
-- **Context Isolation（上下文隔离）**：将注入或召回的 \`<qlex_memory_context>\`（或 \`<memmy_memory_context>\`）严格视为**历史参考背景**；\`<current_user_request>\` 与当前工作区代码/文档始终拥有最高权威。若历史结论与当前代码冲突，以代码为准并向用户指出差异。
-- **No Wrapper Echo（禁止回写包装标签）**：调用 \`retain\` / \`add\` 沉淀记忆时，绝不要把 \`<qlex_memory_context>\`、\`<current_user_request>\` 或大段对话日志原样写入，只沉淀提炼后的**自包含事实、决策、偏好或可复用教训**。
-- **Multi-Agent Attribution（统一来源标识）**：所有本地 Agent（\`codex\`、\`claude_code\`、\`hermes\`、\`antigravity\`、\`dsh\`、\`workbuddy\`、\`zcode\`、\`t3code\`、\`orca\`）共享同一个记忆库。在执行 CLI 时建议显式传入 \`--source <agent-source>\`。
-- **Structured JSON First**：自动化链路或需要精确解析 \`sessionId\`、\`turnId\`、\`injectedContext\`、\`hits\`、\`worldModel\`、\`id\` 时，始终追加 \`--json\`。
-- **Fail-Open & Zero Fabrication**：若记忆库为空、无高相关命中或读写受限，如实说明并继续当前任务，**严禁编造记忆**。
-- **Sandbox 权限提示（如 Codex）**：若沙箱阻止访问 \`~/Documents/QLEX-Memory\`（如 \`EPERM\` / \`Operation not permitted\`），使用提权（escalated permissions）重新运行该命令，不要改为伪造记忆或要求用户手动搬运文件。
-- **Secret Hygiene**：禁止写入明文密钥、Token、私钥、密码或大块原始日志（引擎也会自动剥离 \`<private>...</private>\` 与 \`sk-*\` / \`ghp_*\` 等凭证）。
-
-## 先判断要不要查（When to Recall vs Skip）
-
-| 场景 | 做法 |
-| --- | --- |
-| 新会话启动 / 跨设备或换 Agent 续接同一项目 | 先查 \`profile\`（L3 World Model 四维画像）或 \`session open\` |
-| 问偏好、既定方案、为什么这么设计、历史踩坑/报错 | 用 \`recall\` / \`search\` 检索结论层；命中截断再用 \`get <id>\` 或 \`--expand\` |
-| 明确要求记住某个决策、偏好或排错经验 | 用 \`retain\` / \`add\` 或 \`lesson\` 沉淀，附带 \`--project\` 与简洁 \`--tags\` |
-| 纯本地小改动（改函数名、修格式、解释眼前代码） | **跳过检索**，直接处理当前代码 |
+本机排障使用 \`doctor --json\`。追加 \`--probe\` 只在临时库验证与当前版本相同的脚本，不会调用模型。写入需要支持 node:sqlite 的 Node.js。macOS 或 Linux 可用 sh "<skill_dir>/scripts/qlex-memory.sh" 启动。用 --dir 指定独立库。项目查询、展开和读取始终传 --project。维护命令中的全库操作仅在用户要求时执行。
 
 ## 健康检查与 L3 世界模型画像
 
@@ -66,17 +53,17 @@ node <skill_dir>/scripts/qlex_memory.mjs profile --project myproj --budget 1200 
 
 \`\`\`bash
 # 4 路混合 RRF + 结论层优先 + 阈值门槛（默认 --layer conclusion --depth mid --budget 2048 --min-score 0.25）
-node <skill_dir>/scripts/qlex_memory.mjs recall "关键词或问题" --source <agent-source> --level L1 --depth mid --min-score 0.25 --json
+node <skill_dir>/scripts/qlex_memory.mjs recall "关键词或问题" --source <agent-source> --level L1 --project myproj --depth mid --min-score 0.25 --json
 node <skill_dir>/scripts/qlex_memory.mjs search "关键词或问题" --source <agent-source> --project myproj --json
 
 # 精准读取单条记忆 L2 全文（仅需 ID 或 qlex:// URI，无需传 kind；同时支持 conclusion 与 rollup）
-node <skill_dir>/scripts/qlex_memory.mjs get "<MEMORY_ID>" --json
+node <skill_dir>/scripts/qlex_memory.mjs get "<MEMORY_ID>" --project myproj --json
 
 # 批量按 ID 展开 L2 全文；如需下钻未整理原始会话 Rollup，追加 --include-rollups 或 --layer rollup
-node <skill_dir>/scripts/qlex_memory.mjs recall --expand mem_xxx,rollup_yyy --json
+node <skill_dir>/scripts/qlex_memory.mjs recall --expand mem_xxx,rollup_yyy --project myproj --json
 
 # 搜索可续接的近期历史任务候选（最多 5 条 L1 候选）
-node <skill_dir>/scripts/qlex_memory.mjs resume "上次的发布或重构任务" --limit 5 --json
+node <skill_dir>/scripts/qlex_memory.mjs resume "上次的发布或重构任务" --project myproj --limit 5 --json
 \`\`\`
 
 ## Agent Session & Turn 闭环（可选结构化记录）
@@ -103,8 +90,8 @@ node <skill_dir>/scripts/qlex_memory.mjs session close "$SESSION_ID" --source <a
 | --- | --- | --- |
 | **写入记忆 (Retain / Add)** | \`node <skill_dir>/scripts/qlex_memory.mjs retain "结论正文" --title "标题" --project QLEX --tags 架构,决策 --source <agent-source>\` | 自动脱敏 + 冲突消解 + 按项目主题打标（别名 \`add\`） |
 | **过程教训 (Lesson)** | \`node <skill_dir>/scripts/qlex_memory.mjs lesson "解决方案" --trigger "触发问题" --project myproj --source <agent-source>\` | 保存或强化可复用排错教训（重复确认自动提升置信度） |
-| **知识图谱 (Graph / 3D)** | \`node <skill_dir>/scripts/qlex_memory.mjs graph --entity "QLEX" --history\` | 查询双时态演进边，或用 \`graph-3d --json\` 导出三维星系图 |
-| **虚拟目录 (Browse)** | \`node <skill_dir>/scripts/qlex_memory.mjs browse qlex://rollups --level L0\` | 浏览 \`qlex://\`（\`categories\` / \`items\` / \`rollups\` / \`graph\` / \`reflections\`） |
+| **知识图谱 (Graph / 3D)** | \`node <skill_dir>/scripts/qlex_memory.mjs graph --entity "QLEX" --project myproj --history\` | 查询双时态演进边，或用 \`graph-3d --json\` 导出三维星系图 |
+| **虚拟目录 (Browse)** | \`node <skill_dir>/scripts/qlex_memory.mjs browse qlex://rollups --project myproj --level L0\` | 浏览 \`qlex://\`（\`categories\` / \`items\` / \`rollups\` / \`graph\` / \`reflections\`） |
 | **触发反思 (Reflect)** | \`node <skill_dir>/scripts/qlex_memory.mjs reflect [--project myproj]\` | 基于已验证结论证据合成 \`observation\` 与 \`mental_model\` |
 | **重算向量** | \`node <skill_dir>/scripts/qlex_memory.mjs reindex-embeddings [--force]\` | 重算全部历史记忆多语言向量 |
 | **健康诊断与清理** | \`node <skill_dir>/scripts/qlex_memory.mjs diagnose\` · \`auto-forget [--dry-run]\` | 输出健康分、分层统计、超期/噪声/冲突检测 |
@@ -179,9 +166,11 @@ function printHelp() {
     console.log(\`QLEX Memory CLI (v${MEMORY_SKILL_VERSION})
 
 Usage:
+  qlex_memory.mjs doctor [--probe] [--json]
+  qlex_memory.mjs recover [--json]
   qlex_memory.mjs health [--json]
   qlex_memory.mjs recall|search "<query>" [--source <agent>] [--level L0|L1|L2] [--depth low|mid|high] [--layer conclusion|memory|observation|lesson|rollup|all] [--include-rollups] [--min-score 0.25] [--min-semantic 0.5] [--format full|compact|narrative] [--budget N] [--unlimited] [--expand id1,id2] [--bank ...] [--scope ...] [--project <name>] [--tag <tag>] [--as-of YYYY-MM-DD] [--limit N] [--history] [--json]
-  qlex_memory.mjs get <memory_id_or_uri> [--source <agent>] [--json]
+  qlex_memory.mjs get <memory_id_or_uri> [--project <name>] [--level L0|L1|L2] [--history] [--json]
   qlex_memory.mjs resume "<query>" [--source <agent>] [--project <name>] [--limit 5] [--json]
   qlex_memory.mjs session open [--source <agent>] [--workspace-path <dir>] [--session-id <id>] [--project <name>] [--budget 1200] [--json]
   qlex_memory.mjs session close <session_id> [--source <agent>] [--json]
@@ -197,10 +186,19 @@ Usage:
   qlex_memory.mjs reflect [--project <name>] [--json]
   qlex_memory.mjs graph [--entity <name>] [--history] [--as-of YYYY-MM-DD] [--limit N] [--json]
   qlex_memory.mjs graph-3d [--include-rollups] [--as-of YYYY-MM-DD] [--json]
-  qlex_memory.mjs browse [qlex://uri] [--level L0|L1|L2] [--json]
+  qlex_memory.mjs browse [qlex://uri] [--project <name>] [--level L0|L1|L2] [--json]
   qlex_memory.mjs timeline [--kind daily|weekly|monthly] [--limit N] [--json]
   qlex_memory.mjs compress [--desktop] [--settle] [--json]
   qlex_memory.mjs forget|delete <mem_id> [--reason "..."] [--hard] [--json]
+  qlex_memory.mjs mcp [--read-only]
+  qlex_memory.mjs hook <host> <event> [--capture] [--timeout 800] [--project <name>] [--payload <json>] [--json]
+  qlex_memory.mjs hook-config <host> [--capture] [--timeout 800] [--json]
+  qlex_memory.mjs index-resources --project <name> --root <dir> [--sync-id <id>] [--include a,b] [--json]
+  qlex_memory.mjs context "<query>" --project <name> [--mode explicit|auto|direct|session] [--session-id <id>] [--budget 1200] [--json]
+  qlex_memory.mjs handoff --project <name> --goal "<text>" [--session-id <id>] [--source <agent>] [--completed a,b] [--pending a,b] [--next a,b] [--evidence u1,u2] [--json]
+  qlex_memory.mjs traces [--limit 20] [--json]
+  qlex_memory.mjs diffs [--project <name>] [--limit 20] [--json]
+  qlex_memory.mjs evolve propose|list|review|apply|rollback|history [...] [--json]
   qlex_memory.mjs status [--json]
 \`);
 }
@@ -219,6 +217,25 @@ async function main() {
         return;
     }
 
+    if (cmd === "doctor") {
+        const doctor = require("./doctor.cjs");
+        const result = doctor({ roots: ${JSON.stringify(SKILL_ROOTS)}, files: ${JSON.stringify(RELS)}, probe: Boolean(flags.probe), core });
+        if (asJson) return console.log(JSON.stringify(result, null, 2));
+        console.table(result.entries.map(({ namespace, deployed, matches, cli }) => ({ namespace, deployed, matches, cli })));
+        console.log("仅检查技能文件和脚本。宿主发现与自动调用需分别验证。");
+        return;
+    }
+    if (cmd === "recover") {
+        const result = engine.recoverPending();
+        return console.log(asJson ? JSON.stringify(result) : "QLEX 待提交事件已处理");
+    }
+    if (flags.project !== undefined && (typeof flags.project !== "string" || !flags.project.trim())) {
+        throw new Error("--project 需要非空项目名");
+    }
+    if (flags.level !== undefined && !["L0", "L1", "L2"].includes(String(flags.level).toUpperCase())) {
+        throw new Error("--level 仅支持 L0、L1、L2");
+    }
+    const scope = { project: flags.project, includeHistory: Boolean(flags.history), level: flags.level };
     if (cmd === "health") {
         const st = engine.getStatus();
         const diag = engine.diagnose();
@@ -241,13 +258,13 @@ async function main() {
     if (cmd === "get") {
         const targetId = positionals[1] || (typeof flags.id === "string" ? flags.id : "");
         if (!targetId) throw new Error("请提供要读取的记忆 ID 或 qlex:// URI，例如：get mem_xxxxxxxxxx");
-        const item = engine.getById(targetId);
+        const item = engine.getById(targetId, scope);
         if (!item) throw new Error(\`未找到记忆条目：\${targetId}\`);
         if (asJson) return console.log(JSON.stringify(item, null, 2));
         console.log(\`# \${item.title} (\${item.uri})\`);
         console.log(\`- 类型：\${item.recordKind} · 银行：\${item.bank} · 层级：\${item.tier} · 项目：\${item.project || "全局"} · 来源：\${item.source} · 置信度：\${Math.round((item.confidence ?? 0.85) * 100)}%\`);
         if (item.tags?.length) console.log(\`- 标签：\${item.tags.join(", ")}\`);
-        console.log(\`\\n\${item.l2}\`);
+        console.log(\`\\n\${item.l2 || item.l1 || item.l0}\`);
         if (item.graphEdges?.length) {
             console.log("\\n## 关联图谱边");
             for (const e of item.graphEdges) {
@@ -317,6 +334,7 @@ async function main() {
                 status: typeof flags.status === "string" ? flags.status : "succeeded",
             });
             if (asJson) return console.log(JSON.stringify(res, null, 2));
+            if (res.persistence === "queued") return console.log("Turn queued: " + res.eventId + " (retry with recover)");
             console.log(res.skipped ? \`Turn skipped (\${res.reason})\` : \`Turn recorded: \${res.uri} (\${res.operation})\`);
             return;
         }
@@ -378,7 +396,8 @@ async function main() {
         if (flags["min-keyword"] !== undefined) minScores.keyword = Number(flags["min-keyword"]);
         if (flags["min-score"] !== undefined) minScores.final = Number(flags["min-score"]);
         const res = await engine.recallAsync(query, {
-            level: flags.level || "L1",
+            level: flags.level || (flags.expand || flags["expand-ids"] ? "L2" : "L1"),
+            trackAccess: Boolean(flags["track-access"]),
             depth: flags.depth || flags["recall-depth"] || "mid",
             targetLayer: flags.layer || flags["target-layer"] || (flags["include-rollups"] ? "all" : "conclusion"),
             includeRollups: Boolean(flags["include-rollups"] || flags.includeRollups),
@@ -433,7 +452,8 @@ async function main() {
     if (cmd === "graph-3d" || cmd === "galaxy") {
         const res = engine.exportGraph3D({
             includeRollups: Boolean(flags["include-rollups"]),
-            includeHistory: flags["no-history"] ? false : true,
+            project: flags.project,
+            includeHistory: !flags["no-history"] && (!flags.project || Boolean(flags.history)),
             includeSemanticEdges: flags["no-semantic"] ? false : true,
             asOf: flags["as-of"] || flags.asOf,
         });
@@ -531,7 +551,8 @@ async function main() {
     if (cmd === "graph") {
         const res = engine.graphQuery({
             entity: typeof flags.entity === "string" ? flags.entity : (positionals[1] || ""),
-            includeHistory: flags.history !== undefined ? Boolean(flags.history) : true,
+            project: flags.project,
+            includeHistory: !flags.project || Boolean(flags.history),
             asOf: flags["as-of"] || flags.asOf,
             limit: flags.limit ? Number(flags.limit) : 40,
         });
@@ -546,7 +567,7 @@ async function main() {
 
     if (cmd === "browse" || cmd === "ls") {
         const uri = positionals[1] || "qlex://";
-        const res = engine.browse(uri, flags.level || "L1");
+        const res = engine.browse(uri, flags.level || "L1", scope);
         if (asJson) return console.log(JSON.stringify(res, null, 2));
         console.log(\`# Browse \${res.uri} (\${res.level})\\n\`);
         console.log(res.content);
@@ -555,7 +576,7 @@ async function main() {
 
     if (cmd === "timeline") {
         const kind = ["daily", "weekly", "monthly"].includes(flags.kind) ? flags.kind : "daily";
-        const res = engine.browse(\`qlex://\${kind}\`, flags.level || "L0");
+        const res = engine.browse(\`qlex://\${kind}\`, flags.level || "L0", scope);
         if (asJson) return console.log(JSON.stringify(res, null, 2));
         console.log(\`# QLEX Timeline · \${kind}\\n\`);
         console.log(res.content);
@@ -616,10 +637,179 @@ async function main() {
     if (cmd === "forget" || cmd === "delete") {
         const id = positionals[1];
         if (!id) throw new Error("请提供要遗忘的记忆 ID，例如：forget mem_xxxxxxxxxx");
-        const res = engine.forget(id, { reason: typeof flags.reason === "string" ? flags.reason : "", hard: Boolean(flags.hard) });
+        const res = engine.forget(id, { project: flags.project, reason: typeof flags.reason === "string" ? flags.reason : "", hard: Boolean(flags.hard) });
         if (asJson) return console.log(JSON.stringify(res, null, 2));
         console.log(\`已处理记忆 \${res.id} (\${res.status})\`);
         return;
+    }
+
+    if (cmd === "mcp") {
+        const { startMcpStdioServer } = await import(new URL("./mcp-server.mjs", import.meta.url));
+        startMcpStdioServer({ dir: customDir, readOnly: Boolean(flags["read-only"] || process.env.QLEX_MCP_READONLY === "1") });
+        await new Promise(() => {});
+    }
+
+    if (cmd === "hook") {
+        const { handleHookEvent } = require("./hook-handler.cjs");
+        const host = positionals[1] || "generic";
+        const event = positionals[2] || "";
+        let payload = {};
+        if (typeof flags.payload === "string") {
+            payload = JSON.parse(flags.payload);
+        } else if (!process.stdin.isTTY) {
+            const chunks = [];
+            for await (const c of process.stdin) chunks.push(c);
+            const raw = Buffer.concat(chunks).toString("utf8").trim();
+            if (raw) {
+                try { payload = JSON.parse(raw); } catch { payload = { query: raw }; }
+            }
+        }
+        if (typeof flags.project === "string") payload.project = flags.project;
+        if (typeof flags["session-id"] === "string") payload.sessionId = flags["session-id"];
+        if (typeof flags["turn-id"] === "string") payload.turnId = flags["turn-id"];
+        if (typeof flags.query === "string") payload.query = flags.query;
+        if (typeof flags.answer === "string") payload.answer = flags.answer;
+        if (typeof flags.provider === "string") payload.provider = flags.provider;
+        if (typeof flags.frontend === "string") payload.frontend = flags.frontend;
+        if (typeof flags.profile === "string") payload.profile = flags.profile;
+        if (typeof flags.status === "string") payload.status = flags.status;
+        const out = await handleHookEvent(engine, {
+            host,
+            event,
+            payload,
+            capture: Boolean(flags.capture || process.env.QLEX_HOOK_CAPTURE === "1"),
+            recall: !Boolean(flags["no-recall"]),
+            timeoutMs: flags.timeout ? Number(flags.timeout) : 800,
+            budget: flags.budget ? Number(flags.budget) : 1200,
+        });
+        console.log(JSON.stringify(out, null, 2));
+        return;
+    }
+
+    if (cmd === "hook-config") {
+        const { generateHookConfig } = require("./hook-handler.cjs");
+        const host = positionals[1] || "codex";
+        const launcher = path.join(__dirname, "qlex-memory.sh");
+        const cfg = generateHookConfig(host, launcher, {
+            capture: Boolean(flags.capture),
+            timeoutMs: flags.timeout ? Number(flags.timeout) : 800,
+        });
+        console.log(JSON.stringify(cfg, null, 2));
+        return;
+    }
+
+    if (cmd === "index-resources") {
+        const project = typeof flags.project === "string" ? flags.project : "";
+        const rootDir = typeof flags.root === "string" ? flags.root : process.cwd();
+        const includePaths = typeof flags.include === "string" ? flags.include.split(",").map(s => s.trim()).filter(Boolean) : null;
+        const res = engine.indexProjectResources({
+            project,
+            syncId: typeof flags["sync-id"] === "string" ? flags["sync-id"] : "",
+            rootDir,
+            includePaths,
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(\`已索引项目 \${res.project} (\${res.syncId})：新增 \${res.added} · 更新 \${res.updated} · 未变 \${res.unchanged} · 移除 \${res.removed}（共 \${res.totalResources} 文档 / \${res.totalSections} 段落）\`);
+        return;
+    }
+
+    if (cmd === "context") {
+        const query = positionals.slice(1).join(" ");
+        const res = await engine.assembleContext({
+            query,
+            project: typeof flags.project === "string" ? flags.project : "",
+            syncId: typeof flags["sync-id"] === "string" ? flags["sync-id"] : "",
+            sessionId: typeof flags["session-id"] === "string" ? flags["session-id"] : "",
+            source: typeof flags.source === "string" ? flags.source : "agent",
+            mode: typeof flags.mode === "string" ? flags.mode : "explicit",
+            level: flags.level || "L1",
+            tokenBudget: flags.budget ? Number(flags.budget) : 1200,
+            minScore: flags["min-score"] !== undefined ? Number(flags["min-score"]) : 0.22,
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(res.injectedContext || "_未检索到高于阈值的联合上下文。_");
+        return;
+    }
+
+    if (cmd === "handoff") {
+        const splitCsv = v => typeof v === "string" ? v.split(",").map(s => s.trim()).filter(Boolean) : [];
+        const res = engine.saveSessionHandoff({
+            project: typeof flags.project === "string" ? flags.project : "",
+            syncId: typeof flags["sync-id"] === "string" ? flags["sync-id"] : "",
+            sessionId: typeof flags["session-id"] === "string" ? flags["session-id"] : "",
+            source: typeof flags.source === "string" ? flags.source : "agent",
+            frontend: typeof flags.frontend === "string" ? flags.frontend : "",
+            goal: typeof flags.goal === "string" ? flags.goal : positionals.slice(1).join(" "),
+            completed: splitCsv(flags.completed),
+            pending: splitCsv(flags.pending),
+            nextSteps: splitCsv(flags.next),
+            evidenceUris: splitCsv(flags.evidence),
+            status: typeof flags.status === "string" ? flags.status : "handed_off",
+        });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(\`已保存交接摘要：\${res.uri} (\${res.status})\`);
+        return;
+    }
+
+    if (cmd === "traces") {
+        const list = engine.readTraces({ limit: flags.limit ? Number(flags.limit) : 20 });
+        if (asJson) return console.log(JSON.stringify(list, null, 2));
+        for (const t of list) console.log(\`- [\${t.traceId}] \${t.mode} project=\${t.project || "-"} uris=\${t.selectedUris.length} tokens=\${t.tokensUsed}/\${t.tokenBudget} \${t.latencyMs}ms\`);
+        return;
+    }
+
+    if (cmd === "diffs") {
+        const list = engine.listConsolidationDiffs({ project: flags.project || "", limit: flags.limit ? Number(flags.limit) : 20 });
+        if (asJson) return console.log(JSON.stringify(list, null, 2));
+        for (const d of list) console.log(\`- [\${d.diffId}] rev=\${d.revision} status=\${d.taskStatus} changes=\${d.changes.length}\`);
+        return;
+    }
+
+    if (cmd === "evolve") {
+        const sub = positionals[1] || "list";
+        if (sub === "list") {
+            const list = engine.listSkillRevisions({ skillName: flags.skill || "", status: flags.status || "" });
+            return console.log(JSON.stringify(list, null, 2));
+        }
+        if (sub === "propose") {
+            const res = engine.proposeSkillRevision({
+                skillName: flags.skill || positionals[2] || "",
+                project: flags.project || "",
+                evidenceItemIds: typeof flags.evidence === "string" ? flags.evidence.split(",").map(s => s.trim()).filter(Boolean) : null,
+                triggerCondition: typeof flags.trigger === "string" ? flags.trigger : "",
+            });
+            return console.log(JSON.stringify(res, null, 2));
+        }
+        if (sub === "review") {
+            const res = engine.reviewSkillRevision({
+                revisionId: positionals[2] || flags.id || "",
+                decision: flags.decision || positionals[3] || "",
+                reviewer: typeof flags.reviewer === "string" ? flags.reviewer : "user",
+                note: typeof flags.note === "string" ? flags.note : "",
+            });
+            return console.log(JSON.stringify(res, null, 2));
+        }
+        if (sub === "apply") {
+            const res = engine.applyApprovedRevision({
+                revisionId: positionals[2] || flags.id || "",
+                skillDir: typeof flags["skill-dir"] === "string" ? flags["skill-dir"] : "",
+            });
+            return console.log(JSON.stringify(res, null, 2));
+        }
+        if (sub === "rollback") {
+            const res = engine.rollbackSkillRevision({
+                skillName: flags.skill || positionals[2] || "",
+                targetVersion: Number(flags.version || positionals[3] || 1),
+                skillDir: typeof flags["skill-dir"] === "string" ? flags["skill-dir"] : "",
+                reason: typeof flags.reason === "string" ? flags.reason : "用户按版本撤回",
+            });
+            return console.log(JSON.stringify(res, null, 2));
+        }
+        if (sub === "history") {
+            const list = engine.getSkillVersionHistory(flags.skill || positionals[2] || "");
+            return console.log(JSON.stringify(list, null, 2));
+        }
+        throw new Error(\`未知 evolve 子命令：\${sub}\`);
     }
 
     throw new Error(\`未知命令：\${cmd}。运行 --help 查看帮助。\`);
@@ -636,10 +826,19 @@ function buildSkillFiles() {
     const coreSource = fs.readFileSync(path.join(__dirname, "memory-core.js"), "utf8");
     const embeddingsSource = fs.readFileSync(path.join(__dirname, "memory-embeddings.js"), "utf8");
     const files = [
-        { rel: "SKILL.md", content: buildSkillMarkdown(), executable: false },
+        { rel: "SKILL.md", content: asset("entry.md"), executable: false },
         { rel: "scripts/memory-core.cjs", content: coreSource, executable: false },
         { rel: "scripts/memory-embeddings.cjs", content: embeddingsSource, executable: false },
         { rel: "scripts/qlex_memory.mjs", content: buildCliScript(), executable: true },
+        { rel: "scripts/memory-writer.cjs", content: fs.readFileSync(path.join(__dirname, "memory-writer.cjs"), "utf8"), executable: false },
+        { rel: "scripts/memory-context.cjs", content: fs.readFileSync(path.join(__dirname, "memory-context.cjs"), "utf8"), executable: false },
+        { rel: "scripts/skill-evolution.cjs", content: fs.readFileSync(path.join(__dirname, "skill-evolution.cjs"), "utf8"), executable: false },
+        { rel: "scripts/adapters.cjs", content: asset("adapters.cjs"), executable: false },
+        { rel: "scripts/hook-handler.cjs", content: asset("hook-handler.cjs"), executable: false },
+        { rel: "scripts/mcp-server.mjs", content: asset("mcp-server.mjs"), executable: true },
+        { rel: "scripts/doctor.cjs", content: asset("doctor.cjs"), executable: false },
+        { rel: "scripts/qlex-memory.sh", content: asset("qlex-memory.sh"), executable: true },
+        { rel: "references/commands.md", content: buildReference(), executable: false },
     ];
     const hash = createHash("sha256")
         .update(JSON.stringify(files.map(f => [f.rel, f.content])))
@@ -647,9 +846,12 @@ function buildSkillFiles() {
     return { files, hash };
 }
 
-function computeDirHash(skillDir) {
+function computeDirHash(skillDir, rels = RELS) {
     try {
-        const rels = ["SKILL.md", "scripts/memory-core.cjs", "scripts/memory-embeddings.cjs", "scripts/qlex_memory.mjs"];
+        if (!fs.lstatSync(skillDir).isDirectory()) return null;
+        for (const rel of rels) {
+            if (!fs.lstatSync(path.dirname(path.join(skillDir, rel))).isDirectory()) return null;
+        }
         const tuples = rels.map(rel => {
             const full = path.join(skillDir, ...rel.split("/"));
             const stat = fs.lstatSync(full);
@@ -661,6 +863,19 @@ function computeDirHash(skillDir) {
     } catch {
         return null;
     }
+}
+
+// Never replace a user skill, a symlink, or a package with local additions.
+// The release hash covers all generated files, not just its front matter.
+function managedInstall(dir) {
+    const legacy = computeDirHash(dir, LEGACY_RELS) === LEGACY_360_HASH;
+    const files = legacy ? LEGACY_RELS : RELS;
+    const entries = fs.readdirSync(dir, { recursive: true, withFileTypes: true });
+    if (entries.some(e => {
+        const rel = path.relative(dir, path.join(e.parentPath, e.name)).split(path.sep).join("/");
+        return e.isDirectory() ? !files.some(f => f.startsWith(rel + "/")) : !e.isFile() || !files.includes(rel);
+    })) return false;
+    return legacy;
 }
 
 function installMemorySkill({ home = homedir(), namespaces = Object.keys(SKILL_ROOTS) } = {}) {
@@ -679,6 +894,10 @@ function installMemorySkill({ home = homedir(), namespaces = Object.keys(SKILL_R
                 installed.push({ namespace: ns, path: targetDir, status: "up-to-date" });
                 continue;
             }
+            const current = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+            if (current && (!current.isDirectory() || !managedInstall(targetDir))) {
+                throw new Error("保留未识别的版本、符号链接或本地修改，未覆盖");
+            }
             const tmpDir = fs.mkdtempSync(path.join(rootDir, ".qlex-memory-skill-"));
             let backupDir = null;
             try {
@@ -687,7 +906,9 @@ function installMemorySkill({ home = homedir(), namespaces = Object.keys(SKILL_R
                     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o755 });
                     fs.writeFileSync(dest, f.content, { mode: f.executable ? 0o755 : 0o644 });
                 }
+                if (computeDirHash(tmpDir) !== hash) throw new Error("生成技能哈希校验失败");
                 if (fs.existsSync(targetDir)) {
+                    if (!current || !managedInstall(targetDir)) throw new Error("部署期间技能内容发生变化");
                     backupDir = path.join(rootDir, `.qlex-memory-bak-${randomUUID().slice(0, 8)}`);
                     fs.renameSync(targetDir, backupDir);
                 }
@@ -750,7 +971,28 @@ function getMemorySkillStatus({ home = homedir(), namespaces = Object.keys(SKILL
         upToDateNamespaces,
         missingNamespaces,
         cliPath,
+        duplicateCandidates: upToDateNamespaces.includes("agents") && upToDateNamespaces.includes("codex")
+            ? ["Codex 可能同时发现 .agents 和 .codex。请先在新会话确认共享入口可用。"] : [],
     };
+}
+
+function runMemorySkillDoctor({ home = homedir(), probe = false, checkBinaries = true } = {}) {
+    const doctor = require(path.join(__dirname, "memory-skill", "doctor.cjs"));
+    const { files } = buildSkillFiles();
+    const hasher = createHash("sha256");
+    for (const rel of RELS) {
+        const entry = files.find(f => f.rel === rel);
+        hasher.update(Buffer.from(entry?.content || "", "utf8")).update("\0");
+    }
+    return doctor({
+        roots: SKILL_ROOTS,
+        files: RELS,
+        probe: Boolean(probe),
+        core: memoryCore,
+        home,
+        checkBinaries,
+        referenceHash: hasher.digest("hex"),
+    });
 }
 
 module.exports = {
@@ -759,4 +1001,5 @@ module.exports = {
     buildSkillFiles,
     installMemorySkill,
     getMemorySkillStatus,
+    runMemorySkillDoctor,
 };

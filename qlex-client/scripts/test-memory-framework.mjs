@@ -271,11 +271,11 @@ try {
     const prof = engine.profile({ project: "qlex-client", tokenBudget: 900 });
     assert.ok(prof.text.includes("qlex-client") && prof.tokens_used <= 920);
     const diag = engine.diagnose();
-    assert.equal(diag.engineVersion, "3.5.0");
+    assert.equal(diag.engineVersion, "3.6.0");
     assert.ok(diag.healthScore >= 40 && diag.cognitive.temperatures.hot >= 1);
 
     const cliDiag = JSON.parse(execFileSync(process.execPath, [cliPath, "diagnose", "--json"], { env, encoding: "utf8" }));
-    assert.equal(cliDiag.engineVersion, "3.5.0");
+    assert.equal(cliDiag.engineVersion, "3.6.0");
     const cliProf = JSON.parse(execFileSync(process.execPath, [cliPath, "profile", "--project", "qlex-client", "--budget", "900", "--json"], { env, encoding: "utf8" }));
     assert.ok(cliProf.counts.lessons >= 1);
 
