@@ -22,7 +22,7 @@ function makeFixture(t) {
     assert.deepEqual(failed, []);
     const cli = (...args) => JSON.parse(execFileSync(process.execPath,
         [status.cliPath, ...args, "--dir", dir, "--json"],
-        { env: { ...process.env, HOME: home }, cwd: home, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" }));
+        { env: { ...process.env, HOME: home, USERPROFILE: home }, cwd: home, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" }));
     return { home, dir, engine, status, cli };
 }
 
