@@ -1734,6 +1734,7 @@ function renderEStage() {
             <div class="btn-row">
               <button type="button" class="glass-btn sm primary" data-action="install-memory-skill">✦ 部署 ${ms.totalCount || 9} 工具技能</button>
               <button type="button" class="glass-btn sm" data-action="doctor-memory-skill">✓ 检查接入</button>
+              <button type="button" class="glass-btn sm" data-action="memory-raw-reconcile">▤ 采集对账</button>
               <button type="button" class="glass-btn sm" data-action="toggle-memory-embedding-config">⚡ 多语言向量</button>
               <button type="button" class="glass-btn sm" data-action="memory-profile">项目画像</button>
               <button type="button" class="glass-btn sm" data-action="memory-auto-forget">清理与诊断</button>
@@ -2937,6 +2938,27 @@ document.addEventListener("click", (event) => {
                 memoryPreview = { kind: "doctor", key: `接入诊断 (${doc.passed}/${doc.matched})`, uri: "qlex://doctor", content: lines.join("\n") };
                 renderEStage();
                 notify(`接入检查完成：${doc.passed}/${doc.matched} 份脚本实调通过`);
+                return null;
+            });
+        } else if (act === "memory-raw-reconcile") {
+            void runAction(actionBtn, async () => {
+                const res = await window.qlex.memoryRawIngest({});
+                const rec = res?.reconciliation || await window.qlex.memoryRawReconcile({});
+                const t = rec?.totals || {};
+                const lines = [
+                    `# QLEX 原始会话层采集对账 · 耗时 ${res?.durationMs || 0}ms`,
+                    `- 总览：原生发现 ${t.discovered || 0} · 完整采集 ${t.captured || 0} · 仅元数据 ${t.metadataOnly || 0} · 待处理 ${t.pending || 0} · 失败 ${t.failed || 0} · 已排除 ${t.excluded || 0} · 不可恢复 ${t.unrecoverable || 0}`,
+                    `- 原始库统计：会话 ${res?.stats?.sessions || 0}（完整正文 ${res?.stats?.fullSessions || 0} / 仅元数据 ${res?.stats?.metadataOnlySessions || 0}）· 原始事件 ${res?.stats?.events || 0} 条`,
+                    "",
+                    "## 各工具采集对账（区分完整对话与仅元数据）",
+                    ...(rec?.byTool || []).map(b => {
+                        const reasons = Object.entries(b.missingReasons || {}).map(([k, v]) => `${k}×${v}`).join("、");
+                        return `- **${b.source}** (${b.device})：发现 ${b.discovered} · 完整 ${b.captured} · 仅元数据 ${b.metadataOnly} · 待处理 ${b.pending} · 失败 ${b.failed} · 排除 ${b.excluded} · 消息 ${b.capturedMessages}${reasons ? ` · 原因：${reasons}` : ""}`;
+                    }),
+                ];
+                memoryPreview = { kind: "reconcile", key: `采集对账 (${t.captured || 0}/${t.discovered || 0})`, uri: "qlex://raw/sessions", content: lines.join("\n") };
+                renderEStage();
+                notify(`采集对账完成：完整采集 ${t.captured || 0} / 原生发现 ${t.discovered || 0}（仅元数据 ${t.metadataOnly || 0}）`);
                 return null;
             });
         } else if (act === "memory-profile") {

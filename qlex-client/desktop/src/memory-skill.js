@@ -23,6 +23,7 @@ const LEGACY_360_HASH = "80e6fd3031b9fe9b413f70b0e912a0c7900be401d692669860b836e
 const RELS = [
     ...LEGACY_RELS,
     "scripts/memory-writer.cjs",
+    "scripts/raw-conversation-store.cjs",
     "scripts/memory-context.cjs",
     "scripts/skill-evolution.cjs",
     "scripts/adapters.cjs",
@@ -199,6 +200,7 @@ Usage:
   qlex_memory.mjs traces [--limit 20] [--json]
   qlex_memory.mjs diffs [--project <name>] [--limit 20] [--json]
   qlex_memory.mjs evolve propose|list|review|apply|rollback|history [...] [--json]
+  qlex_memory.mjs raw stats|reconcile|sessions|inspect|reextract|migration-state|cutover [...] [--json]
   qlex_memory.mjs status [--json]
 \`);
 }
@@ -812,6 +814,24 @@ async function main() {
         throw new Error(\`未知 evolve 子命令：\${sub}\`);
     }
 
+    if (cmd === "raw") {
+        const sub = positionals[1] || "stats";
+        if (sub === "stats") return console.log(JSON.stringify(engine.getRawStats?.() || {}, null, 2));
+        if (sub === "reconcile") return console.log(JSON.stringify(engine.getRawReconciliation?.({ source: flags.source || "" }) || {}, null, 2));
+        if (sub === "sessions") return console.log(JSON.stringify(engine.listRawSessions?.({ project: flags.project || "", provider: flags.provider || "", limit: flags.limit ? Number(flags.limit) : 100 }) || {}, null, 2));
+        if (sub === "inspect") {
+            const sid = positionals[2] || flags.id || "";
+            if (!sid) throw new Error("raw inspect 需要提供 sessionUid 或 nativeSessionId");
+            const s = engine.inspectRawSession?.(sid, { project: flags.project || "" });
+            if (!s) throw new Error(\`未找到或无权访问原始会话：\${sid}\`);
+            return console.log(JSON.stringify(s, null, 2));
+        }
+        if (sub === "reextract") return console.log(JSON.stringify(engine.reextractFromRaw?.({ sessionUid: positionals[2] || "", project: flags.project || "" }) || {}, null, 2));
+        if (sub === "migration-state") return console.log(JSON.stringify(engine.getRawMigrationState?.() || {}, null, 2));
+        if (sub === "cutover") return console.log(JSON.stringify(engine.setRawMigrationCutover?.({ enabled: !Boolean(flags.disabled), reason: typeof flags.reason === "string" ? flags.reason : "" }) || {}, null, 2));
+        throw new Error(\`未知 raw 子命令：\${sub}\`);
+    }
+
     throw new Error(\`未知命令：\${cmd}。运行 --help 查看帮助。\`);
 }
 
@@ -831,6 +851,7 @@ function buildSkillFiles() {
         { rel: "scripts/memory-embeddings.cjs", content: embeddingsSource, executable: false },
         { rel: "scripts/qlex_memory.mjs", content: buildCliScript(), executable: true },
         { rel: "scripts/memory-writer.cjs", content: fs.readFileSync(path.join(__dirname, "memory-writer.cjs"), "utf8"), executable: false },
+        { rel: "scripts/raw-conversation-store.cjs", content: fs.readFileSync(path.join(__dirname, "raw-conversation-store.cjs"), "utf8"), executable: false },
         { rel: "scripts/memory-context.cjs", content: fs.readFileSync(path.join(__dirname, "memory-context.cjs"), "utf8"), executable: false },
         { rel: "scripts/skill-evolution.cjs", content: fs.readFileSync(path.join(__dirname, "skill-evolution.cjs"), "utf8"), executable: false },
         { rel: "scripts/adapters.cjs", content: asset("adapters.cjs"), executable: false },

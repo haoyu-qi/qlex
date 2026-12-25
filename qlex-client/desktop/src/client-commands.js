@@ -116,6 +116,18 @@ function createClientCommands({
         }),
         "qlex:skill-evolution-propose": input => memoryArchive.proposeSkillRevision(input || {}),
         "qlex:skill-evolution-review": input => memoryArchive.reviewSkillRevision(input || {}),
+        "qlex:memory-raw-ingest": input => memoryArchive.ingestRawSources({
+            ...(input || {}),
+            customPaths: store.snapshot().collectorPaths,
+        }),
+        "qlex:memory-raw-reconcile": input => memoryArchive.getRawReconciliation(input || {}),
+        "qlex:memory-raw-sessions": input => memoryArchive.listRawSessions(input || {}),
+        "qlex:memory-raw-inspect": input => memoryArchive.inspectRawSession(input?.sessionUid || input?.id || "", input || {}),
+        "qlex:memory-raw-migrate": input => memoryArchive.migrateRawParallel({
+            ...(input || {}),
+            customPaths: store.snapshot().collectorPaths,
+        }),
+        "qlex:memory-raw-cutover": input => memoryArchive.setRawMigrationCutover(input || {}),
 
         "qlex:compress-memory": async () => { await archive(); return broadcast(); },
         "qlex:read-memory-archive": input => memoryArchive.readEntry(input?.kind, input?.key),

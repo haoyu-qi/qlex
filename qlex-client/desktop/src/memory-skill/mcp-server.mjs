@@ -250,7 +250,7 @@ export function createMcpHandler({ engine, readOnly = false } = {}) {
                 const target = args.idOrUri.trim();
                 const project = String(args.project || "").trim() || undefined;
                 const level = args.level || "L2";
-                if (/^qlex:\/\/projects\//i.test(target)) {
+                if (/^qlex:\/\/(?:projects|raw)\//i.test(target)) {
                     const browsed = engine.browse(target, level, { project, includeHistory: Boolean(args.includeHistory) });
                     return toolOk(browsed.content || JSON.stringify(browsed), browsed);
                 }

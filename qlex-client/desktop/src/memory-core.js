@@ -58,6 +58,10 @@ let _contextModule = null;
 try { _contextModule = require("./memory-context.cjs"); } catch { _contextModule = null; }
 let _evolutionModule = null;
 try { _evolutionModule = require("./skill-evolution.cjs"); } catch { _evolutionModule = null; }
+let _rawStoreModule = null;
+try { _rawStoreModule = require("./raw-conversation-store.cjs"); } catch { _rawStoreModule = null; }
+let _rawAdaptersModule = null;
+try { _rawAdaptersModule = require("./collectors/raw-adapters.cjs"); } catch { _rawAdaptersModule = null; }
 const ENGINE_VERSION = "3.6.0";
 const VALID_BANKS = new Set(["world", "experience", "opinion", "observation", "mental_model"]);
 const VALID_SCOPES = new Set(["user", "project", "agent", "session"]);
@@ -3309,11 +3313,12 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                     "qlex://rollups",
                     "qlex://graph",
                     "qlex://projects",
+                    "qlex://raw",
                     "qlex://reflections",
                     "qlex://daily",
                     "qlex://weekly",
                     "qlex://monthly",
-                ].filter((_, idx) => !scoped || idx < 5),
+                ].filter((_, idx) => !scoped || idx < 6),
                 stats,
                 content: level === "L0" ? abstract : overview,
             };
@@ -3322,6 +3327,36 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         const head = parts[0];
         if (head === "projects" && projectContext) {
             return projectContext.browseProjectUri(parts, level, opts);
+        }
+        if (head === "raw" && rawStore) {
+            if (parts.length === 1 || (parts.length === 2 && parts[1] === "sessions")) {
+                const listed = rawStore.listSessions({ project: opts.project || "", limit: 100 });
+                const content = listed.sessions.map(s =>
+                    `- \`${s.uri}\` [${s.provider} · ${s.captureDepth} · ${s.messageCount} 条] ${s.title || s.nativeSessionId}${s.project ? ` (${s.project})` : ""}`
+                ).join("\n") || "_暂无原始会话记录_";
+                return { uri: "qlex://raw/sessions", level, kind: "directory", total: listed.total, sessions: listed.sessions, content };
+            }
+            if (parts[1] === "sessions" && parts[2]) {
+                const sess = rawStore.inspectSession(parts[2], { project: opts.project || "" });
+                if (!sess) throw new Error(`未找到或无权访问原始会话：${parts[2]}`);
+                const lines = [
+                    `# 原始会话 · ${sess.title || sess.nativeSessionId} (${sess.uri})`,
+                    `- 来源：${sess.provider}${sess.frontend ? ` (via ${sess.frontend})` : ""} · 深度：${sess.captureDepth} · 项目：${sess.project || "全局"} · 消息数：${sess.messageCount}`,
+                    "",
+                    ...sess.events.map(e => {
+                        if (e.eventType === "tool_call") return `### [${e.seq}] TOOL CALL: ${e.toolName}\n${e.toolInput || ""}`;
+                        if (e.eventType === "tool_result") return `### [${e.seq}] TOOL RESULT (${e.toolStatus || "ok"}): ${e.toolName || ""}\n${e.toolOutput || ""}`;
+                        return `### [${e.seq}] ${e.role.toUpperCase()}${e.turnStatus === "cancelled" ? " [CANCELLED]" : ""}\n${e.content}`;
+                    }),
+                ];
+                return { uri: sess.uri, level, kind: "raw-session", session: sess, content: lines.join("\n") };
+            }
+            if (parts[1] === "events" && parts[2]) {
+                const ev = rawStore.getEventById(parts[2], { project: opts.project || "" });
+                if (!ev) throw new Error(`未找到或无权访问原始事件：${parts[2]}`);
+                return { uri: ev.uri, level, kind: "raw-event", event: ev, content: ev.content || ev.toolOutput || ev.toolInput || "" };
+            }
+            throw new Error(`未知原始会话路径：${uri}`);
         }
         if (head === "categories") {
             if (parts.length === 1) {
@@ -3700,33 +3735,40 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             }
         }
 
-        // Core Ingestion Path 2 (Fallback when no structured episodes): also staged strictly to raw rollups, NEVER main store!
+        // Core Ingestion Path 2 (Per-source fallback: preserve topics from sources that didn't emit
+        // a structured episode on a given date, avoiding silent drop when other tools have episodes!)
+        const episodeSourceDates = new Set();
+        for (const ep of sessionEpisodes) {
+            if (!ep?.source) continue;
+            const d = ep.date || localDateKey(ep.lastActive || Date.now());
+            episodeSourceDates.add(`${String(ep.source).toLowerCase()}:${d}`);
+        }
         const recentDates = [...topicsByDate.keys()].sort().slice(-14);
-        if (!sessionEpisodes.length) {
-            for (const date of recentDates) {
-                const list = topicsByDate.get(date) || [];
-                for (const entry of list.slice(0, 10)) {
-                    if (!entry.text || !isReusableMemoryCandidate(entry.text)) continue;
-                    const cleanTitle = sanitizeSnippet(entry.text, 56);
-                    if (entry.text.length < 65 || entry.text.trim() === cleanTitle.trim()) continue;
-                    const safeProj = inferCanonicalProject(entry.project, entry.text, managedProjectNames);
-                    const hash = createHash("sha256").update(`${entry.source}|${safeProj}|${entry.text}`).digest("hex").slice(0, 16);
-                    if (cache.ingestedHashes[hash]) continue;
-                    cache.ingestedHashes[hash] = date;
-                    const staged = upsertRawRollup(rollupStore, {
-                        title: cleanTitle,
-                        content: entry.text,
-                        source: entry.source,
-                        originChannel: "import",
-                        originDevice: localDevice,
-                        project: safeProj,
-                        factKey: `topic:${hash}`,
-                        timestamp: entry.ts || Date.now(),
-                        tags: deriveProjectTopicTags({ title: cleanTitle, content: entry.text, project: safeProj, originDevice: localDevice }),
-                    });
-                    if (staged.operation === "ADD" || staged.operation === "UPDATE") {
-                        stagedRollups++;
-                    }
+        for (const date of recentDates) {
+            const list = topicsByDate.get(date) || [];
+            for (const entry of list.slice(0, 20)) {
+                const srcKey = `${String(entry.source || "").toLowerCase()}:${date}`;
+                if (episodeSourceDates.has(srcKey)) continue;
+                if (!entry.text || !isReusableMemoryCandidate(entry.text)) continue;
+                const cleanTitle = sanitizeSnippet(entry.text, 56);
+                if (entry.text.length < 65 || entry.text.trim() === cleanTitle.trim()) continue;
+                const safeProj = inferCanonicalProject(entry.project, entry.text, managedProjectNames);
+                const hash = createHash("sha256").update(`${entry.source}|${safeProj}|${entry.text}`).digest("hex").slice(0, 16);
+                if (cache.ingestedHashes[hash]) continue;
+                cache.ingestedHashes[hash] = date;
+                const staged = upsertRawRollup(rollupStore, {
+                    title: cleanTitle,
+                    content: entry.text,
+                    source: entry.source,
+                    originChannel: "import",
+                    originDevice: localDevice,
+                    project: safeProj,
+                    factKey: `topic:${hash}`,
+                    timestamp: entry.ts || Date.now(),
+                    tags: deriveProjectTopicTags({ title: cleanTitle, content: entry.text, project: safeProj, originDevice: localDevice }),
+                });
+                if (staged.operation === "ADD" || staged.operation === "UPDATE") {
+                    stagedRollups++;
                 }
             }
         }
@@ -5446,6 +5488,12 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
     function getById(idOrUri, opts = {}) {
         const raw = String(idOrUri || "").trim();
         if (!raw) return null;
+        if (rawStore && (/^qlex:\/\/raw\/events\//i.test(raw) || /^rawe_/i.test(raw))) {
+            return rawStore.getEventById(raw, { project: opts.project || "" });
+        }
+        if (rawStore && (/^qlex:\/\/raw\/sessions\//i.test(raw) || /^raws_/i.test(raw))) {
+            return rawStore.inspectSession(raw, { project: opts.project || "" });
+        }
         const cleanId = raw
             .replace(/^qlex:\/\/(?:items|rollups|observations|lessons)\//i, "")
             .replace(/^#/, "");
@@ -5697,16 +5745,102 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         }
     }
 
-    function completeTurn({ turnId = "", sessionId = "", source = "agent", profile: profileName = "default", frontend = "", captureOrigin = "cli", query = "", answer = "", workspacePath = "", project = "", status = "succeeded" } = {}) {
+    function completeTurn({ turnId = "", sessionId = "", source = "agent", profile: profileName = "default", frontend = "", captureOrigin = "cli", query = "", answer = "", toolEvents = [], files = [], workspacePath = "", project = "", status = "succeeded" } = {}) {
         const cleanStatus = ["succeeded", "failed", "cancelled"].includes(String(status)) ? String(status) : "succeeded";
-        if (cleanStatus === "cancelled") {
-            return { recorded: false, skipped: true, reason: "cancelled", turnId, sessionId };
+        const fullQ = scrubSecrets(String(query || "")).trim();
+        const fullA = scrubSecrets(String(answer || "")).trim();
+        const p = pathsOf();
+
+        // Lossless Raw Layer Capture FIRST: zero semantic truncation (preserves short turns, code blocks,
+        // tool results, and cancelled turns as local-only raw history).
+        let rawReceipt = null;
+        if (rawStore && (fullQ || fullA || (Array.isArray(toolEvents) && toolEvents.length))) {
+            try {
+                const rawEvents = [];
+                const now = Date.now();
+                const baseMsgId = turnId || `turn_${now}`;
+                if (fullQ) {
+                    rawEvents.push({
+                        nativeMessageId: `${baseMsgId}:user`,
+                        role: "user",
+                        eventType: "message",
+                        content: fullQ,
+                        files: Array.isArray(files) ? files : [],
+                        linkPrevious: true,
+                        turnStatus: cleanStatus,
+                        frontend,
+                        captureOrigin,
+                        occurredAt: now,
+                    });
+                }
+                for (let idx = 0; idx < (Array.isArray(toolEvents) ? toolEvents.length : 0); idx++) {
+                    const te = toolEvents[idx];
+                    if (!te) continue;
+                    rawEvents.push({
+                        nativeMessageId: `${baseMsgId}:tool:${idx}`,
+                        role: te.eventType === "tool_call" ? "assistant" : "tool",
+                        eventType: te.eventType || "tool_result",
+                        toolName: te.toolName || te.name || "",
+                        toolInput: te.toolInput || te.input || "",
+                        toolOutput: te.toolOutput || te.output || "",
+                        toolStatus: te.toolStatus || te.status || "succeeded",
+                        files: Array.isArray(te.files) ? te.files : [],
+                        linkPrevious: true,
+                        turnStatus: cleanStatus,
+                        frontend,
+                        captureOrigin,
+                        occurredAt: te.occurredAt || now,
+                    });
+                }
+                if (fullA) {
+                    rawEvents.push({
+                        nativeMessageId: `${baseMsgId}:assistant`,
+                        role: "assistant",
+                        eventType: "message",
+                        content: fullA,
+                        files: Array.isArray(files) ? files : [],
+                        linkPrevious: true,
+                        turnStatus: cleanStatus,
+                        frontend,
+                        captureOrigin,
+                        occurredAt: now,
+                    });
+                }
+                const sessSnap = sessionId ? loadAgentSessions(p).sessions.find(s => s.sessionId === sessionId) : null;
+                const cleanSource = sessSnap?.source || sanitizeSnippet(source || "agent", 32) || "agent";
+                const cleanProfile = sanitizeSnippet(profileName || sessSnap?.profile || "default", 32) || "default";
+                const resolvedProj = inferProjectFromWorkspace(workspacePath || sessSnap?.workspacePath, project || sessSnap?.project);
+                rawReceipt = rawStore.ingestSessionBatch({
+                    device: resolveLocalDevice(),
+                    provider: cleanSource,
+                    profile: cleanProfile,
+                    nativeSessionId: sessionId || `turn_${baseMsgId}`,
+                    frontend: sanitizeSnippet(frontend || sessSnap?.frontend || "", 32) || "",
+                    project: resolvedProj,
+                    workspace: workspacePath || sessSnap?.workspacePath || "",
+                    title: fullQ.slice(0, 80) || `Turn ${baseMsgId}`,
+                    captureDepth: "full_messages",
+                    captureOrigin,
+                    startedAt: now,
+                    lastActiveAt: now,
+                }, rawEvents);
+            } catch { /* raw layer error must not break legacy turn receipt */ }
         }
-        const cleanQ = sanitizeSnippet(scrubSecrets(String(query || "")), 260);
-        const cleanA = scrubSecrets(String(answer || "")).trim().slice(0, 1200);
+
+        if (cleanStatus === "cancelled") {
+            return {
+                recorded: false,
+                skipped: true,
+                reason: "cancelled",
+                turnId,
+                sessionId,
+                ...(rawReceipt ? { rawSessionUid: rawReceipt.sessionUid, rawUri: rawReceipt.uri, rawEventIds: rawReceipt.eventIds } : {}),
+            };
+        }
+        const cleanQ = sanitizeSnippet(fullQ, 260);
+        const cleanA = fullA.slice(0, 1200);
         if (!cleanQ && !cleanA) return { recorded: false, skipped: true, reason: "empty_turn", turnId, sessionId };
         if (!turnId) throw new Error("turn complete 需要有效的 turnId");
-        const p = pathsOf();
         const receipt = write(db => {
             const sess = sessionId ? loadAgentSessions(p).sessions.find(s => s.sessionId === sessionId) : null;
             const agent = sanitizeSnippet(source || "agent", 32) || "agent";
@@ -5725,6 +5859,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 content: [cleanQ ? `问题：${cleanQ}` : "", cleanA ? `结论/响应（${cleanStatus}）：${cleanA}` : ""].filter(Boolean).join("\n"),
                 project: resolved, source: cleanSource, agent: cleanSource, originChannel: "episode",
                 ...(cleanFrontend ? { frontend: cleanFrontend } : {}),
+                ...(rawReceipt ? { rawSessionUid: rawReceipt.sessionUid, rawEventIds: rawReceipt.eventIds } : {}),
                 captureOrigin: sanitizeSnippet(captureOrigin || "cli", 24) || "cli",
                 tags: [resolved, cleanSource].filter(Boolean),
             };
@@ -5734,6 +5869,7 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
                 operation: changes ? "ADD" : "NOOP", turnId, sessionId, rollupId,
                 uri: `qlex://rollups/${rollupId}`, status: cleanStatus, eventId: event,
                 profile: cleanProfile, frontend: cleanFrontend || null,
+                ...(rawReceipt ? { rawSessionUid: rawReceipt.sessionUid, rawUri: rawReceipt.uri, rawEventIds: rawReceipt.eventIds } : {}),
             };
         }, p);
         try {
@@ -5918,6 +6054,89 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
         };
     }
 
+    const rawStore = _rawStoreModule?.createRawConversationStore({
+        getArchiveDir: () => pathsOf().root,
+        getDeviceName: () => resolveLocalDevice(),
+    }) || null;
+
+    async function ingestRawSources(opts = {}) {
+        if (!rawStore || !_rawAdaptersModule) {
+            throw new Error("当前运行环境未加载原始会话采集适配器");
+        }
+        return _rawAdaptersModule.ingestAllRawSources({
+            store: rawStore,
+            home: opts.home || home,
+            env: opts.env || process.env,
+            customPaths: opts.customPaths || {},
+            device: opts.device || resolveLocalDevice(),
+            maxFilesPerPass: opts.maxFilesPerPass ?? 0,
+            maxEventsPerPass: opts.maxEventsPerPass ?? 5000,
+            sources: opts.sources || null,
+        });
+    }
+
+    async function migrateRawParallel(opts = {}) {
+        if (!rawStore) throw new Error("当前运行环境未加载原始会话库");
+        const ingestResult = _rawAdaptersModule && opts.skipIngest !== true
+            ? await ingestRawSources(opts)
+            : null;
+        const p = pathsOf();
+        const legacyRollups = loadRollupStore(p).rollups || [];
+        const legacyItems = loadItemStore(p).items || [];
+        const comparison = rawStore.reconcileWithLegacy({ legacyRollups, legacyItems });
+        return {
+            ok: true,
+            legacyPreserved: true,
+            ingest: ingestResult,
+            comparison,
+            migrationState: rawStore.getMigrationState(),
+        };
+    }
+
+    function reextractFromRaw({ sessionUid = "", project = "", limit = 50 } = {}) {
+        if (!rawStore) throw new Error("当前运行环境未加载原始会话库");
+        const targets = sessionUid
+            ? [rawStore.inspectSession(sessionUid, { project, includeCancelled: false })].filter(Boolean)
+            : rawStore.listSessions({ project, captureDepth: "full_messages", limit }).sessions
+                .map(s => rawStore.inspectSession(s.sessionUid, { project, includeCancelled: false }))
+                .filter(Boolean);
+        return write(() => {
+            const p = pathsOf();
+            const rollupStore = loadRollupStore(p);
+            const extracted = [];
+            for (const sess of targets) {
+                const userTexts = sess.events.filter(e => e.role === "user" && e.eventType === "message" && e.content).map(e => e.content);
+                const asstTexts = sess.events.filter(e => e.role === "assistant" && e.eventType === "message" && e.content).map(e => e.content);
+                const toolNames = [...new Set(sess.events.map(e => e.toolName).filter(Boolean))];
+                const files = [...new Set(sess.events.flatMap(e => e.files || []))];
+                if (!userTexts.length && !asstTexts.length) continue;
+                const summary = [
+                    userTexts.length ? `用户消息(${userTexts.length})：${userTexts.slice(-3).join(" | ")}` : "",
+                    asstTexts.length ? `助手结论(${asstTexts.length})：${asstTexts.slice(-2).join("\n")}` : "",
+                    toolNames.length ? `工具：${toolNames.join(", ")}` : "",
+                    files.length ? `文件：${files.slice(0, 12).join(", ")}` : "",
+                    `原始会话追溯：${sess.uri}`,
+                ].filter(Boolean).join("\n");
+                const staged = upsertRawRollup(rollupStore, {
+                    title: sess.title || userTexts[0]?.slice(0, 72) || sess.nativeSessionId,
+                    content: summary,
+                    project: sess.project || "",
+                    source: sess.provider,
+                    agent: sess.profile,
+                    originChannel: "episode",
+                    factKey: `raw:${sess.sessionUid}`,
+                    timestamp: sess.lastActiveAt || Date.now(),
+                    tags: [sess.project, sess.provider, "raw-reextracted"].filter(Boolean),
+                    rawSessionUid: sess.sessionUid,
+                });
+                if (staged.rollup) extracted.push({ rollupId: staged.rollup.id, rawSessionUid: sess.sessionUid, rawUri: sess.uri, operation: staged.operation });
+            }
+            saveRollupStore(rollupStore, p);
+            writeAtomic(p.rollupsMd, renderRollupsMarkdown(rollupStore));
+            return { extractedCount: extracted.length, extracted };
+        });
+    }
+
     const projectContext = _contextModule?.createProjectContextManager({
         pathsOf,
         write,
@@ -5980,6 +6199,23 @@ function createCognitiveMemoryEngine({ getArchiveDir, getProjects, getUsageSnaps
             rollbackSkillRevision: skillEvolution.rollbackSkillRevision,
             listSkillRevisions: skillEvolution.listSkillRevisions,
             getSkillVersionHistory: skillEvolution.getSkillVersionHistory,
+        } : {}),
+        ...(rawStore ? {
+            rawStore,
+            ingestRawSources,
+            migrateRawParallel,
+            reextractFromRaw,
+            getRawReconciliation: opts => rawStore.getReconciliationSummary(opts),
+            listRawSessions: opts => rawStore.listSessions(opts),
+            inspectRawSession: (id, opts) => rawStore.inspectSession(id, opts),
+            getRawEventById: (id, opts) => rawStore.getEventById(id, opts),
+            getRawStats: () => rawStore.getStats(),
+            authorizeRawSessionSync: (uid, opts) => rawStore.authorizeSyncForSession(uid, opts),
+            exportRawSyncBatch: opts => rawStore.exportRawSyncBatch(opts),
+            receiveRawSyncBatch: batch => rawStore.receiveRawSyncBatch(batch),
+            confirmRawSyncAck: ids => rawStore.confirmRawSyncAck(ids),
+            getRawMigrationState: () => rawStore.getMigrationState(),
+            setRawMigrationCutover: opts => rawStore.setMigrationCutover(opts),
         } : {}),
     };
 }
